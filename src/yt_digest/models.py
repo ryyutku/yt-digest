@@ -1,0 +1,91 @@
+# src/yt_digest/models.py
+
+"""Data contracts for the entire pipeline.
+
+Everything that crosses a module boundary is one of these types.
+If a function returns a plain dict, something has gone wrong.
+"""
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+def format_ts(seconds: float) -> str:
+    """Convert seconds to HH:MM:SS."""
+    return str(timedelta(seconds=int(seconds)))
+
+
+class VideoRef(BaseModel):
+    """Identifies the source video."""
+    video_id: str
+    url: str
+    title: str | None = None
+
+
+class TranscriptSegment(BaseModel):
+    """One chunk of speech, with precise start/end times."""
+    start: float
+    end: float
+    text: str
+
+
+class Transcript(BaseModel):
+    """The full transcribed audio, with timestamps."""
+    segments: list[TranscriptSegment]
+    language: str
+    duration: float  # total audio duration in seconds
+
+    def as_text(self, with_timestamps: bool = False) -> str:
+        """Flatten to a single string. Used by the analyzer."""
+        if not with_timestamps:
+            return " ".join(s.text.strip() for s in self.segments)
+        return "\n".join(
+            f"[{format_ts(s.start)}] {s.text.strip()}" for s in self.segments
+        )
+
+    def around(self, timestamp: float, window: float = 5.0) -> str:
+        """Get transcript text within `window` seconds of a timestamp."""
+        lo, hi = timestamp - window, timestamp + window
+        return " ".join(
+            s.text.strip() for s in self.segments if lo <= s.start <= hi
+        )
+
+
+class KeyMoment(BaseModel):
+    """A timestamp the LLM flagged as visually important."""
+    timestamp: float
+    title: str
+    reason: str
+    cue_strength: Literal["strong", "weak", "implied"] = "weak"
+
+
+class Analysis(BaseModel):
+    """Output of the analyzer stage."""
+    summary: str
+    key_moments: list[KeyMoment] = Field(default_factory=list)
+    themes: list[str] = Field(default_factory=list)
+
+class DigestResult(BaseModel):
+    """The final assembled artifact."""
+    ref: VideoRef
+    transcript: Transcript
+    analysis: Analysis
+    screenshots: list[Screenshot] = Field(default_factory=list)
+
+class Screenshot(BaseModel):
+    timestamp: float
+    path: str
+    caption: str | None = None
+    verified: bool = False
+    original_llm_ts: float | None = None  # LLM's guess before snapping
+
+# Resolve forward references now that all classes in this module are defined.
+# Needed because of `from __future__ import annotations` — Pydantic resolves
+# lazily otherwise, which has caused stale class identity issues in this file.
+for _model in (VideoRef, TranscriptSegment, Transcript, KeyMoment, Analysis, Screenshot, DigestResult):
+    _model.model_rebuild()

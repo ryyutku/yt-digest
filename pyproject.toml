@@ -1,0 +1,65 @@
+[project]
+name = "yt-digest"
+version = "0.1.1"
+description = "Turn YouTube videos into structured study documents with summaries, transcripts, and verified screenshots."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Anuk Imsara Opallage", email = "anukim123@gmail.com"}]
+keywords = ["youtube", "transcription", "whisper", "llm", "summarization", "screenshots", "study"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Education",
+    "Topic :: Multimedia :: Video",
+]
+
+dependencies = [
+    "faster-whisper>=1.2",
+    "yt-dlp[default]>=2025.1",
+    "openai>=1.30",
+    "ollama>=0.3",
+    "groq>=0.11",
+    "anthropic>=0.77",
+    "google-genai>=1.0",
+    "mcp>=1.0",
+    "pydantic>=2.6",
+    "python-dotenv>=1.0",
+    "typer>=0.12",
+    "rich>=13.7",
+    "python-docx>=1.1",
+    "pillow>=10.0",
+    "docx2pdf>=0.1.8; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.4", "build>=1.0", "twine>=5.0"]
+
+[project.scripts]
+yt-digest = "yt_digest.cli:app"
+yt-digest-mcp = "yt_digest.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/ryyutku/yt-digest"
+Repository = "https://github.com/ryyutku/yt-digest"
+Issues = "https://github.com/ryyutku/yt-digest/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yt_digest"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/yt_digest",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+    ".env.example",
+]
