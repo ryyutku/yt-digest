@@ -56,6 +56,7 @@ def download_audio(url: str) -> tuple[VideoRef, Path]:
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
         "quiet": True,
         "no_warnings": True,
+        "concurrent_fragment_downloads": 4,
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -104,6 +105,7 @@ def download_video_lowres(
         "merge_output_format": "mp4",
         "quiet": True,
         "no_warnings": True,
+        "concurrent_fragment_downloads": 4,
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -157,6 +159,7 @@ def download_video_hires(url: str, max_height: int = 720) -> tuple[VideoRef, Pat
         "socket_timeout": 30,
         "retries": 3,
         "noplaylist": True,
+        "concurrent_fragment_downloads": 4,
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:

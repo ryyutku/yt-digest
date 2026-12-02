@@ -89,7 +89,7 @@ def detect_scenes(
         "-hide_banner",
         "-i", str(video_path),
         "-an",
-        "-vf", f"select='gt(scene,{threshold})',showinfo",
+        "-vf", f"scale=iw/2:ih/2,select='gt(scene,{threshold})',showinfo",
         "-f", "null",
         "-",
     ]

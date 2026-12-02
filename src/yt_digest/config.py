@@ -44,3 +44,12 @@ EXPORT_PDF = os.getenv("EXPORT_PDF", "true").lower() == "true"
 
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# --- Analyze chunking (override via .env for higher-tier providers) ---
+# Defaults are tuned for Groq free tier (8,000 TPM).
+# For providers with larger limits (Groq Dev, Anthropic, OpenAI), raise these:
+#   ANALYZE_MAX_SINGLE_CHARS=80000
+#   ANALYZE_CHUNK_TARGET_CHARS=50000
+ANALYZE_MAX_SINGLE_CHARS = int(os.getenv("ANALYZE_MAX_SINGLE_CHARS", "20000"))
+ANALYZE_CHUNK_TARGET_CHARS = int(os.getenv("ANALYZE_CHUNK_TARGET_CHARS", "12000"))

@@ -34,6 +34,7 @@ dependencies = [
     "python-docx>=1.1",
     "pillow>=10.0",
     "docx2pdf>=0.1.8; sys_platform == 'win32'",
+    "customtkinter>=5.2"
 ]
 
 [project.optional-dependencies]
@@ -42,6 +43,7 @@ dev = ["pytest>=8", "ruff>=0.4", "build>=1.0", "twine>=5.0"]
 [project.scripts]
 yt-digest = "yt_digest.cli:app"
 yt-digest-mcp = "yt_digest.mcp_server:main"
+yt-digest-gui = "yt_digest.gui:main"
 
 [project.urls]
 Homepage = "https://github.com/ryyutku/yt-digest"

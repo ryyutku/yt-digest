@@ -1,15 +1,17 @@
+# src/yt_digest/document.py
+
 """Write a DigestResult to a .docx file using python-docx.
 
 Screenshots are embedded inline within the walkthrough via [[IMAGE: ts]] markers,
-which the LLM inserts into the summary. Any verified screenshot that doesn't
-match a marker is appended under an "Additional Visuals" section so none are
-silently lost. Every image is capped in width AND height so it never overflows.
+which the LLM inserts into the summary. Every image is capped in both width and
+height so it never overflows the page regardless of aspect ratio.
 """
 from __future__ import annotations
 
 import re
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 import docx.opc.constants
@@ -19,15 +21,39 @@ from docx.oxml.ns import qn
 from docx.shared import Inches, Pt
 from docx.text.paragraph import Paragraph
 
-from yt_digest.config import EXPORT_PDF, OUTPUT_DIR
+from yt_digest import config
 from yt_digest.models import DigestResult, Screenshot, format_ts
 
 # --- regexes -----------------------------------------------------------------
 
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)")
-_IMAGE_MARKER = re.compile(r"\[\[IMAGE:\s*([\d.]+)\s*\]\]")
+# Accept decimal seconds (618.0) OR HH:MM:SS (0:10:18) OR MM:SS (10:18)
+_IMAGE_MARKER = re.compile(
+    r"\[\[IMAGE:\s*(\d+(?:\.\d+)?|\d+:\d{1,2}(?::\d{1,2})?)\s*\]\]"
+)
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+
+
+def _parse_marker_ts(raw: str) -> float:
+    """Parse '618.0' or '0:10:18' or '10:18' into seconds. -1 on failure."""
+    raw = raw.strip()
+    if ":" not in raw:
+        try:
+            return float(raw)
+        except ValueError:
+            return -1.0
+    parts = raw.split(":")
+    try:
+        if len(parts) == 3:
+            h, m, s = (int(p) for p in parts)
+            return h * 3600 + m * 60 + s
+        if len(parts) == 2:
+            m, s = (int(p) for p in parts)
+            return m * 60 + s
+    except ValueError:
+        pass
+    return -1.0
 
 
 # --- main entry -------------------------------------------------------------
@@ -57,12 +83,23 @@ def write_document(result: DigestResult) -> Path:
     doc.add_heading("Full Transcript", level=1)
     _add_transcript(doc, result)
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    # Read config.OUTPUT_DIR at call time, not import time — the GUI can
+    # change it dynamically before each run.
+    out_dir = Path(config.OUTPUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
     safe_title = _slugify(result.ref.title or result.ref.video_id)[:50]
-    output_path = OUTPUT_DIR / f"{safe_title}_{result.ref.video_id}.docx"
-    doc.save(output_path)
+    base_name = f"{safe_title}_{result.ref.video_id}"
 
-    if EXPORT_PDF:
+    output_path = out_dir / f"{base_name}.docx"
+    try:
+        doc.save(output_path)
+    except PermissionError:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output_path = out_dir / f"{base_name}_{stamp}.docx"
+        print(f"[document] primary file locked — saving to {output_path.name}")
+        doc.save(output_path)
+
+    if config.EXPORT_PDF:
         pdf_path = _export_pdf(output_path)
         if pdf_path:
             print(f"[document] PDF saved: {pdf_path}")
@@ -153,7 +190,6 @@ def _add_hyperlink(para: Paragraph, url: str, text: str) -> None:
 
 
 def _add_runs_with_bold(para: Paragraph, text: str) -> None:
-    """Add text to paragraph, honoring **bold** markers."""
     parts = _BOLD_RE.split(text)
     for i, part in enumerate(parts):
         if not part:
@@ -165,7 +201,6 @@ def _add_runs_with_bold(para: Paragraph, text: str) -> None:
 def _find_nearest_screenshot(
     by_llm_ts: dict[int, Screenshot], target: float, tolerance: float = 15.0
 ) -> Screenshot | None:
-    """Search outward from target, up to ±tolerance seconds, for a match."""
     center = round(target)
     for offset in range(int(tolerance) + 1):
         if offset == 0:
@@ -180,7 +215,6 @@ def _find_nearest_screenshot(
 
 
 def _embed_image(doc: Document, screenshot: Screenshot) -> None:
-    """Embed a verified screenshot, capping BOTH width and height."""
     from PIL import Image
 
     if not Path(screenshot.path).exists():
@@ -205,11 +239,6 @@ def _embed_image(doc: Document, screenshot: Screenshot) -> None:
 def _render_markdown(
     doc: Document, markdown: str, screenshots: list[Screenshot]
 ) -> None:
-    """Render markdown, substituting [[IMAGE: ts]] markers with screenshots.
-
-    Any verified screenshot that wasn't placed by a marker gets appended
-    under an "Additional Visuals" section so none are silently dropped.
-    """
     by_llm_ts: dict[int, Screenshot] = {
         round(s.original_llm_ts): s
         for s in screenshots
@@ -223,7 +252,9 @@ def _render_markdown(
             continue
 
         marker = _IMAGE_MARKER.search(stripped)
-        marker_ts = float(marker.group(1)) if marker else None
+        marker_ts = _parse_marker_ts(marker.group(1)) if marker else None
+        if marker_ts is not None and marker_ts < 0:
+            marker_ts = None
         text = _IMAGE_MARKER.sub("", stripped).strip() if marker else stripped
 
         if text:
@@ -247,7 +278,6 @@ def _render_markdown(
                 if shot.original_llm_ts is not None:
                     placed_ts.add(round(shot.original_llm_ts))
 
-    # --- Fallback: emit any verified screenshot not placed inline ---
     unplaced = [
         s for s in screenshots
         if s.verified
@@ -256,7 +286,6 @@ def _render_markdown(
             or round(s.original_llm_ts) not in placed_ts
         )
     ]
-
     if unplaced:
         seen: set[int] = set()
         unique: list[Screenshot] = []
@@ -282,7 +311,6 @@ def _slugify(text: str) -> str:
 
 
 def _export_pdf(docx_path: Path) -> Path | None:
-    """Convert .docx → .pdf. Tries docx2pdf (Word) first, LibreOffice second."""
     pdf_path = docx_path.with_suffix(".pdf")
 
     try:

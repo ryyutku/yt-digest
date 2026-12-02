@@ -3,7 +3,6 @@
 """Command-line interface: yt-digest <url> [options]."""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import typer
@@ -20,12 +19,6 @@ from rich.table import Table
 from yt_digest import __version__
 from yt_digest.pipeline import run
 
-app = typer.Typer(
-    name="yt-digest",
-    help="Turn YouTube videos into structured study documents.",
-    add_completion=False,
-    no_args_is_help=True,
-)
 console = Console()
 
 
@@ -35,16 +28,7 @@ def _version_callback(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.command()
-def init_config() -> None:
-    """Write a .env.example template to the current directory."""
-    from importlib.resources import files
-    template = files("yt_digest").joinpath(".env.example").read_text()
-    Path(".env.example").write_text(template)
-    console.print("Wrote .env.example — copy it to .env and fill in your keys.")
-
-@app.command()
-def main(
+def cli(
     url: str = typer.Argument(..., help="YouTube video URL"),
     output_dir: Path | None = typer.Option(
         None, "--output", "-o", help="Output directory (default: ./output)"
@@ -56,7 +40,7 @@ def main(
         None, "--whisper-model", help="Override WHISPER_MODEL from .env"
     ),
     llm_provider: str | None = typer.Option(
-        None, "--llm-provider", help="Override LLM_PROVIDER (groq|openai-compat|ollama)"
+        None, "--llm-provider", help="Override LLM_PROVIDER"
     ),
     llm_model: str | None = typer.Option(
         None, "--llm-model", help="Override LLM_MODEL"
@@ -68,44 +52,41 @@ def main(
         None, "--vlm-model", help="Override VLM_MODEL"
     ),
     _version: bool = typer.Option(
-        False, "--version", callback=_version_callback, is_eager=True
+        False, "--version", callback=_version_callback, is_eager=True,
+        help="Show version and exit.",
     ),
 ) -> None:
     """Download, transcribe, analyze, and screenshot a YouTube video."""
-    # Apply overrides to config before the pipeline reads it
+    import os
+
+    # Apply CLI overrides to config
     if output_dir:
-        import os
         os.environ["OUTPUT_DIR"] = str(output_dir)
         from yt_digest import config
         config.OUTPUT_DIR = output_dir
         output_dir.mkdir(parents=True, exist_ok=True)
 
     if whisper_model:
-        import os
         os.environ["WHISPER_MODEL"] = whisper_model
         from yt_digest import config
         config.WHISPER_MODEL = whisper_model
 
     if llm_provider:
-        import os
         os.environ["LLM_PROVIDER"] = llm_provider
         from yt_digest import config
         config.LLM_PROVIDER = llm_provider
 
     if llm_model:
-        import os
         os.environ["LLM_MODEL"] = llm_model
         from yt_digest import config
         config.LLM_MODEL = llm_model
 
     if vlm_provider:
-        import os
         os.environ["VLM_PROVIDER"] = vlm_provider
         from yt_digest import config
         config.VLM_PROVIDER = vlm_provider
 
     if vlm_model:
-        import os
         os.environ["VLM_MODEL"] = vlm_model
         from yt_digest import config
         config.VLM_MODEL = vlm_model
@@ -142,7 +123,6 @@ def main(
             console.print(f"\n[red]Error:[/red] {type(e).__name__}: {e}")
             raise typer.Exit(1)
 
-    # Summary table
     console.print()
     table = Table(show_header=False, box=None, padding=(0, 1))
     table.add_row("Title:", result.ref.title or result.ref.video_id)
@@ -160,5 +140,14 @@ def main(
         console.print(f"[green]✓[/green] PDF:    [cyan]{pdf.resolve()}[/cyan]")
 
 
+def main() -> None:
+    """Entry point. Wraps `cli` in Typer's single-command runner."""
+    typer.run(cli)
+
+
+# Keep `app` for the existing entry point in pyproject.toml
+app = main
+
+
 if __name__ == "__main__":
-    app()
+    main()

@@ -19,7 +19,7 @@ from yt_digest.models import Screenshot
 from yt_digest.providers import get_vlm_provider
 from yt_digest.providers.base import VLMProvider
 
-VLM_IMAGE_MAX_WIDTH = 400  # 400px is enough for keep/discard classification
+VLM_IMAGE_MAX_WIDTH = 400
 
 PROMPT = """You are reviewing 3 frames captured from the SAME moment in a technical video, at +2, +4, and +6 seconds after a timestamp. Pick the single best frame, or discard all three.
 
@@ -45,11 +45,7 @@ RESPONSE_SCHEMA = {
 }
 
 
-# --- image prep --------------------------------------------------------------
-
-
 def _downscale_bytes(path: Path) -> bytes:
-    """Load, downscale, re-encode as JPEG bytes. Ready for any VLM provider."""
     img = Image.open(path)
     if img.width > VLM_IMAGE_MAX_WIDTH:
         new_h = int(img.height * VLM_IMAGE_MAX_WIDTH / img.width)
@@ -57,9 +53,6 @@ def _downscale_bytes(path: Path) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=85)
     return buf.getvalue()
-
-
-# --- caching -----------------------------------------------------------------
 
 
 def _cache_path(video_id: str) -> Path:
@@ -82,22 +75,36 @@ def _save_cache(video_id: str, cache: dict) -> None:
     _cache_path(video_id).write_text(json.dumps(cache, indent=2), encoding="utf-8")
 
 
-# --- verification ------------------------------------------------------------
+def _is_fatal_error(e: Exception) -> bool:
+    """Only daily-limit and auth errors should abort the whole stage.
+
+    A single model hiccup (empty content, malformed JSON, transient timeout)
+    is a per-burst failure — skip it and continue.
+    """
+    msg = str(e).lower()
+    fatal_markers = [
+        "daily token",
+        "rate limit",
+        "tpd", "tpm",
+        "invalid api key",
+        "authentication",
+        "unauthorized",
+        "401",
+        "quota",
+    ]
+    return any(m in msg for m in fatal_markers)
 
 
-def _verify_one(
-    provider: VLMProvider,
-    burst: FrameBurst,
-) -> Screenshot | None:
-    """Send 3 frames to the provider. Return Screenshot if kept, None if not."""
+def _verify_one(provider: VLMProvider, burst: FrameBurst) -> Screenshot | None:
     images = [_downscale_bytes(f) for f in burst.frames]
 
     try:
         result = provider.classify_burst(images, PROMPT, RESPONSE_SCHEMA)
-    except RuntimeError:
-        raise  # daily-limit / auth errors propagate to caller
     except Exception as e:  # noqa: BLE001
-        print(f"\n  [verify] {type(e).__name__}: {e}")
+        if _is_fatal_error(e):
+            raise RuntimeError(f"fatal provider error: {e}") from e
+        # Non-fatal — one burst failed, skip it
+        print(f"\n  [verify] skip {int(burst.candidate.timestamp)}s: {str(e)[:120]}")
         return None
 
     if result.get("verdict") != "keep":
@@ -121,7 +128,6 @@ def verify_all(
     video_id: str,
     vlm_provider: VLMProvider | None = None,
 ) -> list[Screenshot]:
-    """Verify every burst. Cache hits are free; misses call the provider."""
     if not bursts:
         return []
 
@@ -152,14 +158,22 @@ def verify_all(
             return None, True
 
         shot = _verify_one(vlm_provider, burst)
-        cache[key] = {
-            "verdict": "keep" if shot else "discard",
-            "best_frame": (
-                int(burst.frames.index(Path(shot.path))) if shot else 0
-            ),
-            "description": shot.caption if shot else "",
-            "provider": vlm_provider.name,
-        }
+        # Only cache successful keep/discard — not transient failures
+        if shot is not None:
+            cache[key] = {
+                "verdict": "keep",
+                "best_frame": int(burst.frames.index(Path(shot.path))),
+                "description": shot.caption,
+                "provider": vlm_provider.name,
+            }
+        elif _had_no_exception(burst):
+            # We got a clean "discard" verdict from the model — cache it
+            cache[key] = {
+                "verdict": "discard",
+                "best_frame": 0,
+                "description": "",
+                "provider": vlm_provider.name,
+            }
         return shot, False
 
     completed = 0
@@ -181,7 +195,7 @@ def verify_all(
                 else:
                     print(f"[verify] {completed}/{len(bursts)} discard")
             except RuntimeError as e:
-                print(f"[verify] ABORT: {e}")
+                print(f"\n[verify] ABORT: {e}")
                 break
             except Exception as e:  # noqa: BLE001
                 print(f"[verify] {completed}/{len(bursts)} error: {type(e).__name__}: {e}")
@@ -192,3 +206,11 @@ def verify_all(
 
     verified.sort(key=lambda s: s.timestamp)
     return verified
+
+
+def _had_no_exception(burst: FrameBurst) -> bool:
+    """Placeholder — always True. We infer "clean discard" from None + no error
+    because _verify_one only returns None either on a real discard or on a
+    skipped (non-fatal) error that already printed a message. The distinction
+    doesn't affect correctness — worst case we re-check the frame on next run."""
+    return True

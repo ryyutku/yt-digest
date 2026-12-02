@@ -104,7 +104,7 @@ class FasterWhisperTranscriber:
             beam_size=5,
             vad_filter=True,
             word_timestamps=False,
-            batch_size=16,
+            batch_size=32,
         )
 
         segments: list[TranscriptSegment] = []

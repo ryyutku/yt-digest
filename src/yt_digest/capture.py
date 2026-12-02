@@ -26,7 +26,7 @@ from yt_digest.align import AlignedCandidate
 from yt_digest.config import CACHE_DIR
 from yt_digest.download import download_video_hires
 
-FULL_DOWNLOAD_THRESHOLD = 20 * 60  # seconds — 20 min
+FULL_DOWNLOAD_THRESHOLD = 60 * 60  # seconds — 60 min
 SEGMENT_BEFORE = 2.0
 SEGMENT_AFTER = 10.0
 FRAME_OFFSETS = (2.0, 4.0, 6.0)
@@ -142,6 +142,14 @@ def capture_all(
         _, full_video = download_video_hires(url)
 
     bursts: list[FrameBurst] = []
+    # Skip candidates that are too close to the end of the video.
+    # Frame offsets go up to +6s, so anything within ~10s of end will fail.
+    safe_cutoff = max(0.0, duration - 10.0)
+    candidates = [c for c in candidates if c.timestamp < safe_cutoff]
+    if not candidates:
+        print("[capture] no candidates within safe timestamp range")
+        return []
+
     for i, cand in enumerate(candidates, 1):
         print(f"[capture] {i}/{len(candidates)} at {cand.timestamp:.0f}s ...", end=" ", flush=True)
         try:

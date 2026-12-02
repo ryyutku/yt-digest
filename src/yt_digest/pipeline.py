@@ -3,6 +3,7 @@
 """Orchestrate the full pipeline. UI-agnostic — CLI, Flask, Streamlit all call `run()`."""
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +50,23 @@ def run(
     report("Downloading audio", 0.0)
     ref, audio_path = download_audio(url)
 
+    # --- Fire off video download in the background (if we need it) ---
+    # Transcription + LLM analysis don't depend on the video file, so we can
+    # overlap the download with them. Saves 15-60s depending on video length.
+    video_holder: dict = {}
+    video_thread: threading.Thread | None = None
+
+    if not skip_screenshots:
+        def _bg_download_video() -> None:
+            try:
+                _, vp = download_video_lowres(url)
+                video_holder["path"] = vp
+            except Exception as e:  # noqa: BLE001
+                video_holder["error"] = e
+
+        video_thread = threading.Thread(target=_bg_download_video, daemon=True)
+        video_thread.start()
+
     report("Transcribing audio", 0.10)
     transcript = transcribe(audio_path, transcriber=transcriber)
 
@@ -57,8 +75,12 @@ def run(
 
     screenshots = []
     if not skip_screenshots:
-        report("Downloading low-res video", 0.55)
-        _, video_path = download_video_lowres(url)
+        report("Waiting for video download", 0.55)
+        if video_thread is not None:
+            video_thread.join()
+        if "error" in video_holder:
+            raise video_holder["error"]
+        video_path = video_holder["path"]
 
         report("Detecting scene changes", 0.62)
         scene_stats = detect_scenes(video_path)
