@@ -5,21 +5,37 @@
 Other modules read these as ``config.NAME`` at call time, so the CLI and the
 GUI can change them per run.
 """
+from __future__ import annotations
+
 import os
 import sys
 from pathlib import Path
 
-from dotenv import find_dotenv, load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
 FROZEN = bool(getattr(sys, "frozen", False))  # running from the packaged .exe
 
-# First match wins: the folder you run from, then next to the .exe, then the
-# source checkout. Real environment variables always beat .env values.
-load_dotenv(find_dotenv(usecwd=True))
+# First match wins: the folder you run from, then next to the .exe or the source
+# checkout, then yt-digest/.env in your home folder. Real environment variables always beat .env values.
+_FOLDER_FROM: dict[str, Path] = {}
+
+
+def _load(file: str | Path) -> None:
+    """Load a .env, noting which one set a folder: "./cache" means beside that file."""
+    if not file or not Path(file).is_file():
+        return
+    for key in ("OUTPUT_DIR", "CACHE_DIR"):
+        if key not in os.environ and dotenv_values(file).get(key):
+            _FOLDER_FROM[key] = Path(file).resolve().parent
+    load_dotenv(file)
+
+
+_load(find_dotenv(usecwd=True))
 if FROZEN:
-    load_dotenv(Path(sys.executable).parent / ".env")
+    _load(Path(sys.executable).parent / ".env")
 else:
     load_dotenv()
+_load(Path.home() / "yt-digest" / ".env")
 
 
 def _first_env(*keys: str) -> str | None:
@@ -60,8 +76,17 @@ PREFER_CAPTIONS = os.getenv("PREFER_CAPTIONS", "false").lower() == "true"
 
 # --- Output & caching. Folders are created on first use, not on import. ---
 _BASE = Path.home() / "yt-digest" if FROZEN else Path(".")
-OUTPUT_DIR = Path(os.getenv("OUTPUT_DIR") or _BASE / "output")
-CACHE_DIR = Path(os.getenv("CACHE_DIR") or _BASE / "cache")
+
+
+def _folder(key: str, default: str) -> Path:
+    raw = os.getenv(key)
+    if not raw:
+        return _BASE / default
+    return _FOLDER_FROM.get(key, Path(".")) / Path(raw).expanduser()
+
+
+OUTPUT_DIR = _folder("OUTPUT_DIR", "output")
+CACHE_DIR = _folder("CACHE_DIR", "cache")
 EXPORT_PDF = os.getenv("EXPORT_PDF", "true").lower() == "true"
 
 # --- Analyze chunking ---

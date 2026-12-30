@@ -20,6 +20,7 @@ from rich.progress import (
 from rich.table import Table
 
 from yt_digest import __version__
+from yt_digest.equations import plain, tidy
 from yt_digest.pipeline import run
 
 console = Console()
@@ -140,7 +141,7 @@ def cli(
 
     console.print()
     if quick:
-        console.print(Markdown(result.analysis.summary))
+        console.print(Markdown(plain(tidy(result.analysis.summary))))
         console.print()
     table = Table(show_header=False, box=None, padding=(0, 1))
     table.add_row("Title:", result.ref.title or result.ref.video_id)

@@ -13,6 +13,8 @@ import yt_digest.mcp_server as m
 from yt_digest.models import *
 def fake(url, **kw):
     print("progress message that must not reach stdout")
+    if url == "bad":
+        raise ValueError("No API key for groq")
     r = DigestResult(ref=VideoRef(video_id="abcdefghijk", url=url, title="T"),
         transcript=Transcript(segments=[], language="en", duration=1), analysis=Analysis(summary="the summary"))
     return r, None
@@ -45,5 +47,8 @@ def test_tools_over_stdio():
         assert tools == {"summarize_video", "digest_video"}
         reply = send("tools/call", 3, name="summarize_video", arguments={"url": "x"})
         assert "the summary" in reply["result"]["content"][0]["text"]
+        reply = send("tools/call", 4, name="summarize_video", arguments={"url": "bad"})
+        assert reply["result"]["isError"]
+        assert "No API key for groq" in reply["result"]["content"][0]["text"]
     finally:
         proc.kill()

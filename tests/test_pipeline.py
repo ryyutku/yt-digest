@@ -204,7 +204,7 @@ def test_captions_are_joined_without_overlap():
 
 
 def test_inline_markdown():
-    from yt_digest.models import inline_pieces
+    from yt_digest.equations import inline_pieces
 
     assert inline_pieces("a **b `c`** *d* `e*f*` 2 * 3 * 4") == [
         ("a ", ""), ("b c", "bold"), (" ", ""), ("d", "italic"), (" ", ""),
@@ -246,3 +246,73 @@ def test_env_file_in_working_folder_is_used(tmp_path):
     )
     assert out.stdout.strip() == "from-my-folder", out.stderr
     assert sorted(p.name for p in tmp_path.iterdir()) == [".env"]  # importing creates nothing
+
+
+@pytest.mark.parametrize("latex, text", [
+    (r"dS_t = \mu S_t dt", "dSₜ = μSₜdt"),
+    (r"\sum_{i=1}^{n} x_i^2", "∑ᵢ₌₁ⁿxᵢ²"),
+    (r"\frac{1}{2}\sigma^2", "(1/2)σ²"),
+    (r"\begin{aligned}a&=b\\ c&=d\end{aligned}", "a, = b; c, = d"),
+])
+def test_equations(latex, text):
+    from yt_digest.equations import to_omml, to_text
+
+    assert to_omml(latex) is not None
+    assert to_text(latex) == text
+
+
+def test_equations_are_told_apart_from_prices_and_code():
+    from yt_digest.equations import inline_pieces, tidy, to_omml
+
+    def styles(s):
+        return [style for _, style in inline_pieces(s) if style]
+
+    assert styles("costs $5 and $10, or $5-$10 a year") == []
+    assert styles("`$HOME_X`") == ["code"]
+    assert styles(r"\(x^2\), $a_1$ and **bold \(y\)**") == ["math", "math", "bold", "math"]
+    assert tidy("\\[\n a = b \n\\]") == r"\[ a = b \]"
+    assert tidy("\x0crac{a}{b} \x01") == r"\frac{a}{b} "  # badly escaped JSON
+    assert to_omml(r"\frac{") is None
+
+
+def test_document_has_real_equations(tmp_path):
+    from docx import Document
+
+    from yt_digest.document import _render_markdown
+
+    doc = Document()
+    _render_markdown(doc, "\\[ E = mc^2 \\]\n```python\nx = 1\n```\nbad \\(\\frac{\\)", [])
+    doc.save(tmp_path / "t.docx")
+    first, code, bad = Document(tmp_path / "t.docx").paragraphs
+    assert "<m:oMath>" in first._p.xml and "\\[" not in first.text
+    assert code.text == "x = 1"
+    assert bad.text.startswith("bad")
+
+
+def test_folders_are_relative_to_the_env_file(tmp_path):
+    (tmp_path / ".env").write_text("CACHE_DIR=./cache\nOUTPUT_DIR=out\n")
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("CACHE_DIR", "OUTPUT_DIR")}
+    env["PYTHONPATH"] = str(Path(__file__).parent.parent / "src")
+    out = subprocess.run(
+        [sys.executable, "-c", "from yt_digest import config as c; print(c.CACHE_DIR); print(c.OUTPUT_DIR)"],
+        cwd=inner, env=env, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    assert [Path(p) for p in out] == [tmp_path.resolve() / "cache", tmp_path.resolve() / "out"]
+
+
+def test_openai_gets_the_settings_it_accepts():
+    from yt_digest.providers.openai_compat_provider import _limits
+
+    assert set(_limits("https://api.openai.com/v1", 100, 0.3)) == {"max_completion_tokens"}
+    assert set(_limits("http://localhost:1234/v1", 100, 0.3)) == {"max_tokens", "temperature"}
+
+
+def test_saved_keys_are_not_plain_text(tmp_path, monkeypatch):
+    gui = pytest.importorskip("yt_digest.gui")
+    monkeypatch.setattr(gui, "SETTINGS_FILE", tmp_path / "s.json")
+    assert gui.save_settings({"keys": {"groq": "secret-key", "gemini": ""}})
+    if sys.platform == "win32":
+        assert "secret-key" not in (tmp_path / "s.json").read_text()
+    assert gui.load_settings()["keys"] == {"groq": "secret-key", "gemini": ""}

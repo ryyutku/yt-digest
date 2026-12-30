@@ -26,9 +26,23 @@ $packages = @("-e", "$root[exe]")
 if (-not $CpuOnly) { $packages += "nvidia-cublas-cu12", "nvidia-cuda-runtime-cu12" }
 Invoke-Step $py (@("-m", "pip", "install", "--quiet", "--disable-pip-version-check") + $packages)
 
+# PyInstaller empties the app folder, so set aside anything the app saved there.
+$app = "$root\dist-exe\yt-digest"
+$kept = "$root\build-exe\kept"
+$userItems = ".env", "cache", "output"
+foreach ($name in $userItems) {
+    if (Test-Path "$app\$name") {
+        New-Item -ItemType Directory -Force $kept | Out-Null
+        Move-Item "$app\$name" "$kept\$name"  # stops here if an older one is still waiting
+    }
+}
+
 $env:YTD_GPU = if ($CpuOnly) { "0" } else { "1" }
 Invoke-Step $py @(
     "-m", "PyInstaller", "$PSScriptRoot\yt-digest.spec", "--noconfirm",
     "--distpath", "$root\dist-exe", "--workpath", "$root\build-exe", "--log-level", "WARN"
 )
+foreach ($name in $userItems) {
+    if (Test-Path "$kept\$name") { Move-Item "$kept\$name" "$app\$name" }
+}
 Write-Host "Built: $root\dist-exe\yt-digest\YT Digest.exe"

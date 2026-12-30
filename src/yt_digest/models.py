@@ -7,30 +7,11 @@ If a function returns a plain dict, something has gone wrong.
 """
 from __future__ import annotations
 
-import re
 from datetime import timedelta
 
 from typing import Literal
 
 from pydantic import BaseModel, Field
-
-
-_INLINE_RE = re.compile(
-    r"\*\*(.+?)\*\*|(?<![\w*])\*(?=\S)([^*]+?)(?<=\S)\*(?![\w*])|`([^`]+)`"
-)
-
-
-def inline_pieces(text: str) -> list[tuple[str, str]]:
-    """Split a line of Markdown into (text, "" | "bold" | "italic" | "code")."""
-    pieces, end = [], 0
-    for m in _INLINE_RE.finditer(text):
-        pieces.append((text[end:m.start()], ""))
-        style = ("bold", "italic", "code")[m.lastindex - 1]
-        inner = m[m.lastindex]
-        pieces.append((inner.replace("`", "") if style == "bold" else inner, style))
-        end = m.end()
-    pieces.append((text[end:], ""))
-    return [p for p in pieces if p[0]]
 
 
 def format_ts(seconds: float) -> str:

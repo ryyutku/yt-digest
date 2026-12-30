@@ -15,7 +15,7 @@ _THINKING_ROOM = 8000
 class _AnthropicBase:
     name = "anthropic"
 
-    def __init__(self, api_key: str, model: str = "claude-opus-4-6"):
+    def __init__(self, api_key: str, model: str = "claude-opus-5-6"):
         if not api_key:
             raise ValueError("The Anthropic provider requires an api_key")
         self.client = Anthropic(api_key=api_key, max_retries=4)

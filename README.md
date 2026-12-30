@@ -149,7 +149,7 @@ YouTube URL
 
 ## Configuration
 
-All settings go in a `.env` file in the directory where you run yt-digest. Values are read on startup; CLI flags override them per-run without changing the file.
+All settings go in a `.env` file in the directory where you run yt-digest, or in `yt-digest/.env` in your home folder to use them everywhere. Relative folders such as `./cache` are relative to the `.env` file. Values are read on startup; CLI flags override them per-run without changing the file.
 
 ### LLM providers (transcript analysis)
 
@@ -177,7 +177,7 @@ Get a key at https://console.groq.com/keys. Free tier: 1,000 requests/day on the
 
 ```env
 LLM_PROVIDER=anthropic
-LLM_MODEL=claude-opus-4-6
+LLM_MODEL=claude-opus-5-6
 LLM_API_KEY=sk-ant-...
 ```
 
@@ -248,7 +248,7 @@ VLM_API_KEY=gsk_...
 | Provider | Recommended VLM |
 |---|---|
 | Groq | `qwen/qwen3.8-27b`, `meta-llama/llama-4-scout-17b-16e-instruct` |
-| Anthropic | `claude-opus-4-6`, `claude-sonnet-4-6` |
+| Anthropic | `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-haiku-5-5` |
 | Gemini | `gemini-3.8-flash`, `gemini-3.8-pro` |
 | Ollama | `qwen2.5vl:3b`, `qwen2.5vl:7b`, `llava:7b` |
 | LM Studio | any loaded multimodal model |
@@ -381,9 +381,9 @@ yt-digest "https://youtube.com/watch?v=..." -o ./my-notes
 yt-digest-gui
 ```
 
-Paste a link, choose **Quick summary** or **Full document**, and read the result in the window. The summary appears as soon as it is ready, while screenshots are still being checked. Past digests are kept in the Library. Providers, models and keys are under Settings, each with a Test connection button.
+Paste a link, choose **Quick summary** or **Full document**, and read the result in the window. The summary appears as soon as it is ready, while screenshots are still being checked. Past digests are kept in the Library. Under Settings, add a key for each service you use, then choose the provider and model for summaries and for screenshots. Test connection checks each one.
 
-Settings are stored in `.yt-digest-gui.json` in your home folder. API keys are saved there as plain text.
+Settings are stored in `.yt-digest-gui.json` in your home folder. On Windows, API keys are encrypted with your Windows account. On macOS and Linux they are saved as plain text.
 
 ---
 
@@ -399,7 +399,7 @@ The script sets up its own environment in `.venv-build`. The first build downloa
 
 This creates `dist-exe\yt-digest\` with `YT Digest.exe` (the app), `yt-digest.exe` (command line) and `yt-digest-mcp.exe` (MCP server). Keep the files in that folder together. Add `-CpuOnly` to leave out the NVIDIA libraries and make it much smaller.
 
-The packaged app saves to `yt-digest\` in your home folder and reads a `.env` placed next to the .exe. Deno is still needed for downloads.
+The packaged app saves to `yt-digest\` in your home folder and reads a `.env` placed next to the .exe or in that folder. Deno is still needed for downloads.
 
 ---
 
@@ -407,7 +407,9 @@ The packaged app saves to `yt-digest\` in your home folder and reads a `.env` pl
 
 yt-digest ships an MCP server with two tools: summarize_video returns a quick summary as text, and digest_video makes the full document. Once registered with an MCP-capable client, you can ask the client to generate a study guide and it will run yt-digest for you, then read the resulting PDF and teach from it.
 
-This runs entirely on your machine. Nothing goes through a third-party server. Your API keys stay in your .env.
+yt-digest runs on your machine and has no server of its own. The transcript, and any screenshots being checked, are sent to the providers you choose. With Ollama for both, they stay on your machine.
+
+MCP clients start the server from their own folder, so it can't see a `.env` in your project. Put your settings in `yt-digest/.env` in your home folder (`C:\Users\you\yt-digest\.env` on Windows), or pass them in the client's config as shown below. Documents are saved to `yt-digest/output` in your home folder unless you set `OUTPUT_DIR`.
 
 ### Claude Desktop
 
@@ -425,11 +427,17 @@ Add:
 {
   "mcpServers": {
     "yt-digest": {
-      "command": "yt-digest-mcp"
+      "command": "yt-digest-mcp",
+      "env": {
+        "LLM_PROVIDER": "groq",
+        "LLM_API_KEY": "your-key"
+      }
     }
   }
 }
 ```
+
+Leave out `env` if you use the home folder `.env`. If the client can't find `yt-digest-mcp`, give its full path (`where yt-digest-mcp` on Windows, `which yt-digest-mcp` elsewhere). With the Windows app, use the path to `yt-digest-mcp.exe`.
 
 Restart Claude Desktop. The MCP tools icon appears in the chat input. Then:
 

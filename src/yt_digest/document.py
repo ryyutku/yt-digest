@@ -19,17 +19,19 @@ from pathlib import Path
 
 import docx.opc.constants
 from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt
 from docx.text.paragraph import Paragraph
 
 from yt_digest import config
-from yt_digest.models import DigestResult, Screenshot, format_ts, inline_pieces
+from yt_digest.equations import inline_pieces, plain, tidy, to_omml, to_text
+from yt_digest.models import DigestResult, Screenshot, format_ts
 
 # --- regexes -----------------------------------------------------------------
 
-_HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)")
 # Accept decimal seconds (618.0) OR HH:MM:SS (0:10:18) OR MM:SS (10:18)
 _IMAGE_MARKER = re.compile(
@@ -141,8 +143,8 @@ def _add_key_moments(doc: Document, result: DigestResult) -> None:
         para = doc.add_paragraph(style="List Bullet")
         _add_timestamp_link(para, moment.timestamp, result.ref.video_id)
         para.add_run("  ").bold = True
-        para.add_run(moment.title).bold = True
-        para.add_run(f" — {moment.reason}")
+        para.add_run(plain(moment.title)).bold = True
+        _add_styled_runs(para, f" — {moment.reason}")
 
 
 def _add_transcript(doc: Document, result: DigestResult) -> None:
@@ -195,12 +197,25 @@ def _add_hyperlink(para: Paragraph, url: str, text: str) -> None:
 
 
 def _add_styled_runs(para: Paragraph, text: str) -> None:
-    for piece, style in inline_pieces(text):
+    pieces = inline_pieces(text)
+    # An equation alone on its line is centred, as in a textbook.
+    alone = [s for _, s in pieces if s == "math"] == ["math"] and not re.search(
+        r"\w", "".join(t for t, s in pieces if s != "math"))
+    for piece, style in pieces:
+        if style == "math":
+            equation = to_omml(piece)
+            if equation is None:
+                para.add_run(to_text(piece)).italic = True
+            else:
+                para._p.append(equation)
+            continue
         run = para.add_run(piece)
         run.bold = style == "bold" or None  # None keeps the heading style
         run.italic = style == "italic" or None
         if style == "code":
             run.font.name = "Consolas"
+    if alone and para.style.name == "Normal":
+        para.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
 
 def _find_nearest_screenshot(
@@ -238,7 +253,7 @@ def _embed_image(doc: Document, screenshot: Screenshot) -> None:
     doc.add_picture(str(screenshot.path), width=Inches(width))
     doc.paragraphs[-1].paragraph_format.keep_with_next = True  # caption stays with it
     cap = doc.add_paragraph()
-    cap.add_run(f"▲ {screenshot.caption or 'Screenshot'}").italic = True
+    cap.add_run(f"▲ {plain(screenshot.caption) or 'Screenshot'}").italic = True
     doc.add_paragraph()
 
 
@@ -252,9 +267,19 @@ def _render_markdown(
     }
     placed_ts: set[int] = set()
 
-    for line in markdown.splitlines():
+    in_code = False
+    for line in tidy(markdown).splitlines():
         stripped = line.strip()
-        if not stripped:
+        if stripped.startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            para = doc.add_paragraph()
+            para.paragraph_format.space_after = Pt(0)
+            run = para.add_run(line.rstrip())
+            run.font.name, run.font.size = "Consolas", Pt(9.5)
+            continue
+        if not stripped or re.fullmatch(r"-{3,}|\*{3,}", stripped):
             continue
 
         marker = _IMAGE_MARKER.search(stripped)

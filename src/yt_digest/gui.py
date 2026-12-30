@@ -6,6 +6,8 @@ Run with:  yt-digest-gui   (or python -m yt_digest.gui)
 """
 from __future__ import annotations
 
+import base64
+import copy
 import json
 import os
 import queue
@@ -24,8 +26,9 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 
 from yt_digest import __version__, config
+from yt_digest.equations import inline_pieces, plain, tidy, to_text
 from yt_digest.history import list_digests
-from yt_digest.models import DigestResult, format_ts, inline_pieces
+from yt_digest.models import DigestResult, format_ts
 from yt_digest.pipeline import DigestCancelled, run
 from yt_digest.providers import PROVIDERS, make_provider
 
@@ -36,20 +39,33 @@ ICON = Path(__file__).parent / "assets" / "icon.ico"
 MODELS = {
     "llm": {
         "groq": ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
-        "anthropic": ["claude-opus-4-6", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"],
+        "anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-4-6"],
         "gemini": ["gemini-3.8-flash", "gemini-3.8-pro"],
         "openai-compat": ["gpt-4o"],
         "ollama": ["llama3.1:8b"],
     },
     "vlm": {
         "groq": ["qwen/qwen3.8-27b"],
-        "anthropic": ["claude-opus-4-6", "claude-opus-5-6", "claude-haiku-5-5"],
+        "anthropic": ["claude-opus-5-6", "claude-haiku-5-5", "claude-opus-4-6"],
         "gemini": ["gemini-3.8-flash"],
         "openai-compat": ["gpt-4o"],
         "ollama": ["qwen2.5vl:3b"],
     },
 }
 DEFAULT_URLS = {"openai-compat": "https://api.openai.com/v1", "ollama": "http://localhost:11434"}
+NAMES = {
+    "groq": "Groq",
+    "anthropic": "Claude (Anthropic)",
+    "gemini": "Gemini (Google)",
+    "openai-compat": "OpenAI or compatible",
+    "ollama": "Ollama (on this PC, no key)",
+}
+KEY_PAGES = {
+    "groq": "https://console.groq.com/keys",
+    "anthropic": "https://platform.claude.com/settings/keys",
+    "gemini": "https://aistudio.google.com/apikey",
+    "openai-compat": "https://platform.openai.com/api-keys",
+}
 WHISPER_MODELS = ["large-v3-turbo", "large-v3", "medium", "small", "base", "tiny"]
 
 QUICK, FULL = "Quick summary", "Full document"
@@ -87,17 +103,61 @@ def _silence_child_consoles() -> None:
     subprocess.Popen = SilentPopen  # type: ignore[misc]
 
 
+def _windows_crypt(function: str, data: bytes) -> bytes:
+    """Encrypt or decrypt with the signed-in Windows account (DPAPI)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+    source = Blob(len(data), ctypes.cast(ctypes.create_string_buffer(data, len(data)),
+                                         ctypes.POINTER(ctypes.c_char)))
+    result = Blob()
+    call = getattr(ctypes.WinDLL("crypt32", use_last_error=True), function)
+    if not call(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(result)):
+        raise OSError(ctypes.get_last_error(), f"{function} failed")
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        free = ctypes.WinDLL("kernel32").LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free(ctypes.cast(result.data, ctypes.c_void_p))
+
+
+def _lock(key: str) -> str:
+    if not key or sys.platform != "win32":
+        return key
+    return "dpapi:" + base64.b64encode(_windows_crypt("CryptProtectData", key.encode())).decode()
+
+
+def _unlock(saved: str) -> str:
+    if not saved.startswith("dpapi:"):
+        return saved
+    try:
+        return _windows_crypt("CryptUnprotectData", base64.b64decode(saved[6:])).decode()
+    except (OSError, ValueError, AttributeError):
+        return ""  # saved by another Windows account or PC
+
+
 def load_settings() -> dict:
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            return {}
+        data["keys"] = {name: _unlock(key) for name, key in data.get("keys", {}).items()}
+        return data
     except (OSError, ValueError):
         return {}
 
 
-def save_settings(data: str) -> bool:
+def save_settings(data: dict) -> bool:
     try:
-        SETTINGS_FILE.write_text(data, encoding="utf-8")
+        data = {**data, "keys": {name: _lock(key) for name, key in data["keys"].items()}}
+        text = json.dumps(data, indent=2)
+        partial = SETTINGS_FILE.with_suffix(".tmp")
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(SETTINGS_FILE)  # never leaves a half-written file
         return True
     except OSError as e:
         print(f"[gui] could not save settings: {e}")
@@ -150,7 +210,7 @@ def _entry(parent, **kw):
 
 
 class ProviderForm:
-    """Provider, model, key and address for one role ("llm" or "vlm")."""
+    """Provider, model and address for one role ("llm" or "vlm")."""
 
     def __init__(self, app: App, parent, kind: str, title: str, hint: str):
         self.app, self.kind = app, kind
@@ -158,7 +218,7 @@ class ProviderForm:
         card = app.card(parent, title, hint)
 
         self.provider = ctk.CTkOptionMenu(
-            card, values=list(PROVIDERS), command=self._switch, height=36, corner_radius=8,
+            card, values=[NAMES[p] for p in PROVIDERS], command=self._switch, height=36, corner_radius=8,
             fg_color=HOVER, button_color=HOVER, button_hover_color=LINE, text_color=TEXT,
         )
         self.model = ctk.CTkComboBox(
@@ -166,18 +226,10 @@ class ProviderForm:
             fg_color=CARD, button_color=LINE, text_color=TEXT,
             command=lambda _v: self._note_model(),
         )
-        key_row = ctk.CTkFrame(card, fg_color="transparent")
-        key_row.grid_columnconfigure(0, weight=1)
-        self.key = _entry(key_row, show="•")
-        self.key.grid(row=0, column=0, sticky="ew")
-        self.reveal = _button(key_row, "Show", self._toggle_key, width=64)
-        self.reveal.grid(row=0, column=1, padx=(8, 0))
         self.url = _entry(card)
 
         app.field(card, 0, "Provider", self.provider)
         app.field(card, 1, "Model", self.model)
-        self.key_label = app.field(card, 2, "API key", key_row)
-        self.key_row = key_row
         self.url_label = app.field(card, 3, "Address", self.url)
 
         test_row = ctk.CTkFrame(card, fg_color="transparent")
@@ -193,18 +245,17 @@ class ProviderForm:
     def load(self, provider: str, profiles: dict[str, dict]) -> None:
         self.profiles = profiles
         self.current = provider if provider in PROVIDERS else PROVIDERS[0]
-        self.provider.set(self.current)
+        self.provider.set(NAMES[self.current])
         self._fill()
 
-    def _switch(self, provider: str) -> None:
+    def _switch(self, name: str) -> None:
         self._remember()
-        self.current = provider
+        self.current = next(p for p in PROVIDERS if NAMES[p] == name)
         self._fill()
 
     def _remember(self) -> None:
         self.profiles[self.current] = {
             "model": self.model.get().strip(),
-            "key": self.key.get().strip(),
             "url": self.url.get().strip(),
         }
 
@@ -213,27 +264,27 @@ class ProviderForm:
         suggestions = MODELS[self.kind][name]
         self.model.configure(values=suggestions)
         self.model.set(saved.get("model") or suggestions[0])
-        for widget, value in (
-            (self.key, saved.get("key", "")),
-            (self.url, saved.get("url") or DEFAULT_URLS.get(name, "")),
-        ):
-            widget.delete(0, "end")
-            widget.insert(0, value)
+        self.url.delete(0, "end")
+        self.url.insert(0, saved.get("url") or DEFAULT_URLS.get(name, ""))
         self._note_model()
-        for shown, widgets in (
-            (name != "ollama", (self.key_label, self.key_row)),
-            (name in DEFAULT_URLS, (self.url_label, self.url)),
-        ):
-            for w in widgets:
-                w.grid() if shown else w.grid_remove()
+        for w in (self.url_label, self.url):
+            w.grid() if name in DEFAULT_URLS else w.grid_remove()
         if name == "ollama":
             self._list_ollama_models(self.url.get().strip())
 
     def _note_model(self) -> None:
-        weak = self.kind == "vlm" and self.model.get().startswith("moondream")
-        self.status.configure(
-            text="moondream is too small for this and most checks fail. Try qwen2.5vl:3b."
-            if weak else "", text_color=DANGER)
+        note = ""
+        if self.kind == "vlm" and self.model.get().startswith("moondream"):
+            note = "moondream is too small for this and most checks fail. Try qwen2.5vl:3b."
+        elif self._key_missing():
+            note = f"Add your {NAMES[self.current]} key above."
+        self.status.configure(text=note, text_color=DANGER)
+
+    def _key_missing(self) -> bool:
+        if self.current == "ollama" or self.app.key(self.current):
+            return False
+        # Local servers such as LM Studio don't ask for a key.
+        return self.current != "openai-compat" or "api.openai.com" in self.url.get()
 
     def _list_ollama_models(self, host: str) -> None:
         def work() -> None:
@@ -247,22 +298,18 @@ class ProviderForm:
                                 and self.model.configure(values=names)))
         threading.Thread(target=work, daemon=True).start()
 
-    def _toggle_key(self) -> None:
-        hidden = self.key.cget("show") != ""
-        self.key.configure(show="" if hidden else "•")
-        self.reveal.configure(text="Hide" if hidden else "Show")
-
     def values(self) -> dict:
         self._remember()
-        return {"provider": self.current, **self.profiles[self.current]}
+        return {"provider": self.current, "key": self.app.key(self.current),
+                **self.profiles[self.current]}
 
     def missing(self) -> str | None:
         """What still has to be filled in, or None."""
         v = self.values()
         if not v["model"]:
             return "a model name"
-        if v["provider"] in ("groq", "anthropic", "gemini") and not v["key"]:
-            return f"an API key for {v['provider']}"
+        if self._key_missing():
+            return f"an API key for {NAMES[v['provider']]}"
         if v["provider"] == "openai-compat" and not v["url"]:
             return "the address of the API"
         return None
@@ -572,7 +619,8 @@ class App(ctk.CTk):
         self.pdf_btn.configure(text="Open PDF" if has_pdf or not self.docx else "Create PDF")
 
     def _summary_text(self) -> str:
-        return re.sub(r"\n{3,}", "\n\n", re.sub(r"\[\[IMAGE:.*?\]\]", "", self.result.analysis.summary)).strip()
+        text = re.sub(r"\[\[IMAGE:.*?\]\]", "", tidy(self.result.analysis.summary))
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
 
     def _render(self) -> None:
         r = self.result
@@ -590,27 +638,36 @@ class App(ctk.CTk):
 
         for w in r.warnings:
             parts.append((f"{w}\n\n", "warn"))
+        in_code = False
         for line in self._summary_text().splitlines():
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                parts.append((line + "\n", "code"))
+                continue
             line = line.strip()
             if not line:
                 continue
-            heading = re.match(r"#{1,4}\s+(.*)", line)
+            heading = re.match(r"#{1,6}\s+(.*)", line)
             bullet = re.match(r"[-*]\s+(.*)", line)
             if heading:
-                parts.append(("".join(t for t, _ in inline_pieces(heading[1])) + "\n", "heading"))
+                parts.append(("".join(t for t, _ in inline_pieces(plain(heading[1]))) + "\n", "heading"))
                 continue
             base = "bullet" if bullet else "body"
             if bullet:
                 parts.append(("•  ", base))
                 line = bullet[1]
             for piece, style in inline_pieces(line):
+                if style == "math":
+                    piece = to_text(piece)
                 parts.append((piece, (base, style) if style else base))
             parts.append(("\n", base))
         if r.analysis.key_moments:
             parts.append(("Key moments\n", "heading"))
             for m in r.analysis.key_moments:
                 parts += [(format_ts(m.timestamp), "link", m.timestamp),
-                          (f"  {m.title}", ("bullet", "bold")), (f"  {m.reason}\n", "bullet")]
+                          (f"  {plain(m.title)}", ("bullet", "bold")), (f"  {plain(m.reason)}\n", "bullet")]
         self._write(parts)
 
     def _write(self, parts: list[tuple]) -> None:
@@ -632,6 +689,7 @@ class App(ctk.CTk):
         t.tag_configure("warn", font=font(13), foreground=DANGER[pick])
         t.tag_configure("bold", font=font(14, "bold"))
         t.tag_configure("italic", font=font(14, "italic"))
+        t.tag_configure("math", font=("Cambria", -round(15 * scale)))
         t.tag_configure("code", font=("Consolas", -round(13 * scale)))
         t.tag_configure("link", font=font(13), foreground=ACCENT[pick], lmargin1=round(12 * scale))
         t.tag_bind("link", "<Enter>", lambda _e: t.configure(cursor="hand2"))
@@ -753,6 +811,23 @@ class App(ctk.CTk):
         body = ctk.CTkFrame(scroll, fg_color="transparent")
         body.pack(fill="x", padx=(0, 10))
 
+        card = self.card(body, "API keys",
+                         "Add a key for each service you use. You only need one, or none with Ollama.")
+        self.keys: dict[str, ctk.CTkEntry] = {}
+        for i, (name, page_url) in enumerate(KEY_PAGES.items()):
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.grid_columnconfigure(0, weight=1)
+            entry = self.keys[name] = _entry(row, show="•")
+            entry.grid(row=0, column=0, sticky="ew")
+            entry.bind("<KeyRelease>", lambda _e: self._keys_changed())
+            show = _button(row, "Show", None, width=64)
+            show.configure(command=lambda e=entry, b=show: self._reveal(e, b))
+            show.grid(row=0, column=1, padx=(8, 0))
+            _button(row, "Get key", lambda u=page_url: webbrowser.open(u), width=76).grid(
+                row=0, column=2, padx=(8, 0))
+            self.field(card, i, "OpenAI" if name == "openai-compat" else NAMES[name], row)
+        row.grid_configure(pady=(5, 16))
+
         self.llm = ProviderForm(self, body, "llm", "Summary model",
                                 "Reads the transcript and writes the summary.")
         self.vlm = ProviderForm(self, body, "vlm", "Screenshot model",
@@ -785,6 +860,18 @@ class App(ctk.CTk):
         self.look.grid_configure(sticky="w", pady=16)
         return page
 
+    def key(self, provider: str) -> str:
+        return self.keys[provider].get().strip() if provider in self.keys else ""
+
+    def _keys_changed(self) -> None:
+        self.llm._note_model()
+        self.vlm._note_model()
+
+    def _reveal(self, entry: ctk.CTkEntry, button: ctk.CTkButton) -> None:
+        hidden = entry.cget("show") != ""
+        entry.configure(show="" if hidden else "•")
+        button.configure(text="Hide" if hidden else "Show")
+
     def _set_look(self, mode: str) -> None:
         ctk.set_appearance_mode(mode)
         if self.result:
@@ -800,6 +887,7 @@ class App(ctk.CTk):
 
     def _load_values(self) -> None:
         s = self.settings
+        keys, forms = dict(s.get("keys", {})), []
         for kind, form in (("llm", self.llm), ("vlm", self.vlm)):
             upper = kind.upper()
             env_provider = getattr(config, f"{upper}_PROVIDER")
@@ -815,6 +903,15 @@ class App(ctk.CTk):
                     "model": s[f"{kind}_model"], "key": s.get(f"{kind}_key", ""), "url": "",
                 }
             profiles.update(s.get("profiles", {}).get(kind, {}))
+            # Older settings kept a key per role; now each service has one key.
+            for name in sorted(profiles, key=lambda n: n != provider):
+                old = profiles[name].pop("key", "")
+                if old and not keys.get(name):
+                    keys[name] = old
+            forms.append((form, provider, profiles))
+        for name, entry in self.keys.items():
+            entry.insert(0, keys.get(name, ""))
+        for form, provider, profiles in forms:
             form.load(provider, profiles)
         self.out.insert(0, s.get("output_dir") or str(Path(config.OUTPUT_DIR).resolve()))
         self.whisper.set(s.get("whisper_model", config.WHISPER_MODEL))
@@ -829,12 +926,13 @@ class App(ctk.CTk):
         self._on_mode(self.mode.get())
         self.screens.configure(command=self._refresh_notice)
 
-    def _current_settings(self) -> str:
+    def _current_settings(self) -> dict:
         llm, vlm = self.llm.values(), self.vlm.values()
-        return json.dumps({
+        return copy.deepcopy({
             "output_dir": self.out.get().strip(),
             "llm_provider": llm["provider"],
             "vlm_provider": vlm["provider"],
+            "keys": {name: entry.get().strip() for name, entry in self.keys.items()},
             "profiles": {"llm": self.llm.profiles, "vlm": self.vlm.profiles},
             "whisper_model": self.whisper.get(),
             "no_screenshots": not self.screens.get(),
@@ -842,7 +940,7 @@ class App(ctk.CTk):
             "export_pdf": bool(self.pdf.get()),
             "appearance": self.look.get(),
             "mode": self.mode.get(),
-        }, indent=2)
+        })
 
     def _save(self) -> None:
         data = self._current_settings()

@@ -26,6 +26,7 @@ datas = [
     *collect_data_files("faster_whisper"),
     *collect_data_files("docx"),
     *collect_data_files("yt_dlp_ejs"),
+    *collect_data_files("latex2mathml"),
     *copy_metadata("mcp"),
 ]
 

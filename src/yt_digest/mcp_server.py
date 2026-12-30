@@ -6,23 +6,38 @@ Run with:  yt-digest-mcp
 """
 from __future__ import annotations
 
+import os
 import sys
 from contextlib import redirect_stdout
+from pathlib import Path
 
 try:
     from mcp.server import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp.exceptions import ToolError
 
+from yt_digest import config
 from yt_digest.pipeline import run
 
 mcp = MCPServer("yt-digest")
+
+# MCP clients start this from a folder of their own, often one that can't be
+# written to, so files go to the home folder unless a location was set.
+for _name, _default in (("OUTPUT_DIR", "output"), ("CACHE_DIR", "cache")):
+    if not os.getenv(_name):
+        setattr(config, _name, Path.home() / "yt-digest" / _default)
 
 
 def _run(url: str, **kwargs):
     # stdout carries the MCP protocol, so progress messages must not go there.
     with redirect_stdout(sys.stderr):
-        return run(url, **kwargs)
+        try:
+            return run(url, **kwargs)
+        except Exception as e:
+            # Only a ToolError's message reaches the client.
+            raise ToolError(str(e)[:500]) from e
 
 
 @mcp.tool()

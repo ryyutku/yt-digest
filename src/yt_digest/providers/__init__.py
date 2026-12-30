@@ -46,6 +46,11 @@ def make_provider(
     if provider in ("openai", "compat"):
         provider = "openai-compat"
     cls = _classes(provider)[0 if kind == "llm" else 1]
+    if provider in ("groq", "anthropic", "gemini") and not api_key:
+        raise ValueError(
+            f"No API key for {provider}. Set {kind.upper()}_API_KEY in a .env file "
+            "or the environment."
+        )
     if provider == "ollama":
         return cls(model=model, host=url or _OLLAMA_HOST)
     if provider == "openai-compat":
