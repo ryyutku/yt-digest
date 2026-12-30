@@ -3,13 +3,12 @@
 """Native Ollama provider — runs local models, no API key needed.
 
 Install once:  https://ollama.com
-Pull models:   ollama pull moondream
-               ollama pull qwen3-vl:4b
-               ollama pull qwen2.5vl:3b-q4_K_M
+Pull models:   ollama pull qwen2.5vl:3b      (screenshots)
+               ollama pull llama3.1:8b       (summaries)
 
 Configure via .env:
     VLM_PROVIDER=ollama
-    VLM_MODEL=moondream
+    VLM_MODEL=qwen2.5vl:3b
     VLM_HOST=http://localhost:11434
 """
 from __future__ import annotations
@@ -19,12 +18,9 @@ import re
 
 import ollama
 
-# Qwen3 and some newer models have a "thinking" mode that consumes tokens
-# before producing output. If num_predict is too low, they run out of tokens
-# mid-thought and return empty content. We disable thinking where possible
-# and give enough budget to survive it if it sneaks through.
-_VLM_NUM_PREDICT = 1500
 _LLM_NUM_PREDICT = 8192
+_VLM_NUM_PREDICT = 400
+_KEEP_ALIVE = "10m"  # loading a model can take longer than using it
 
 
 def _extract_json(text: str) -> dict:
@@ -59,132 +55,77 @@ def _extract_json(text: str) -> dict:
     raise ValueError(f"no JSON found in response: {text[:200]}")
 
 
-class OllamaLLMProvider:
+class _OllamaBase:
     name = "ollama"
 
     def __init__(self, model: str, host: str = "http://localhost:11434"):
         if not model:
-            raise ValueError("OllamaLLMProvider requires a model name")
+            raise ValueError("The Ollama provider requires a model name")
         self.model = model
         self.host = host
+        self.client = ollama.Client(host=host, timeout=600)
 
-    def generate_json(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        schema: dict,
-        max_tokens: int = _LLM_NUM_PREDICT,
+    def _ask(
+        self, messages: list[dict], schema: dict, temperature: float,
+        max_tokens: int, num_ctx: int,
     ) -> dict:
         try:
-            resp = ollama.chat(
+            resp = self.client.chat(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=messages,
                 format=schema,
+                think=False,  # thinking would use up the output budget
+                keep_alive=_KEEP_ALIVE,
                 options={
-                    "temperature": 0.3,
+                    "temperature": temperature,
                     "num_predict": max_tokens,
-                    "think": False,  # disable Qwen3 thinking mode
+                    # Ollama silently cuts prompts that exceed its default.
+                    "num_ctx": num_ctx,
                 },
             )
-        except TypeError:
-            # Older Ollama SDK doesn't accept "think" — retry without it
-            resp = ollama.chat(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                format=schema,
-                options={"temperature": 0.3, "num_predict": max_tokens},
-            )
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Ollama LLM error: {e}") from e
+        except ConnectionError as e:
+            raise RuntimeError(f"Ollama is not running at {self.host}") from e
+        except ollama.ResponseError as e:
+            hint = f" Run: ollama pull {self.model}" if e.status_code == 404 else ""
+            raise RuntimeError(f"Ollama error: {e.error}{hint}") from e
 
-        msg = resp.get("message", {}) or {}
-        content = (msg.get("content") or "").strip()
-
-        # Fallback: some models put the answer in `thinking` when think=False fails
+        content = (resp.message.content or resp.message.thinking or "").strip()
         if not content:
-            thinking = (msg.get("thinking") or "").strip()
-            if thinking:
-                content = thinking
-
-        if not content:
-            raise RuntimeError(
-                f"Ollama ({self.model}) returned empty content. "
-                f"If using qwen3, try increasing num_predict or use moondream."
-            )
-
+            raise RuntimeError(f"Ollama ({self.model}) returned empty content")
         try:
             return _extract_json(content)
         except ValueError as e:
             raise RuntimeError(f"Ollama ({self.model}) returned non-JSON: {e}") from e
 
 
-class OllamaVLMProvider:
-    name = "ollama"
+class OllamaLLMProvider(_OllamaBase):
+    def generate_json(
+        self, system_prompt: str, user_prompt: str, schema: dict,
+        max_tokens: int = _LLM_NUM_PREDICT,
+    ) -> dict:
+        needed = (len(system_prompt) + len(user_prompt)) // 3 + max_tokens
+        num_ctx = min(-(-needed // 2048) * 2048, 32768)
+        return self._ask(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            schema, 0.3, max_tokens, num_ctx,
+        )
 
-    def __init__(self, model: str, host: str = "http://localhost:11434"):
-        if not model:
-            raise ValueError("OllamaVLMProvider requires a model name")
-        self.model = model
-        self.host = host
+
+class OllamaVLMProvider(_OllamaBase):
+    def preload(self) -> None:
+        """Load the model into memory ahead of the first request."""
+        self.client.generate(
+            model=self.model, prompt="", keep_alive=_KEEP_ALIVE, options={"num_ctx": 2048}
+        )
 
     def classify_burst(
-        self,
-        images: list[bytes],
-        prompt: str,
-        schema: dict,
+        self, images: list[bytes], prompt: str, schema: dict,
         max_tokens: int = _VLM_NUM_PREDICT,
     ) -> dict:
-        try:
-            resp = ollama.chat(
-                model=self.model,
-                messages=[{
-                    "role": "user",
-                    "content": prompt,
-                    "images": images,
-                }],
-                format=schema,
-                options={
-                    "temperature": 0.1,
-                    "num_predict": max_tokens,
-                    "think": False,
-                },
-            )
-        except TypeError:
-            resp = ollama.chat(
-                model=self.model,
-                messages=[{
-                    "role": "user",
-                    "content": prompt,
-                    "images": images,
-                }],
-                format=schema,
-                options={"temperature": 0.1, "num_predict": max_tokens},
-            )
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"Ollama VLM error: {e}") from e
-
-        msg = resp.get("message", {}) or {}
-        content = (msg.get("content") or "").strip()
-
-        if not content:
-            thinking = (msg.get("thinking") or "").strip()
-            if thinking:
-                content = thinking
-
-        if not content:
-            raise RuntimeError(
-                f"Ollama VLM ({self.model}) returned empty content — likely "
-                f"thinking mode consumed all {max_tokens} tokens. "
-                f"Try: ollama pull moondream (2B, no thinking)"
-            )
-
-        try:
-            return _extract_json(content)
-        except ValueError as e:
-            raise RuntimeError(f"Ollama VLM ({self.model}) returned non-JSON: {e}") from e
+        return self._ask(
+            [{"role": "user", "content": prompt, "images": images}],
+            schema, 0.1, max_tokens, 2048 * max(1, len(images)),
+        )

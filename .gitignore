@@ -230,6 +230,11 @@ marimo/_lsp/
 __marimo__/
 
 # Streamlit
-.streamlit/secrets.tomlbuild/
+.streamlit/secrets.toml
+
+# yt-digest
+token.txt
+!packaging/yt-digest.spec
 build-exe/
 dist-exe/
+.venv-build/

@@ -8,9 +8,12 @@ height so it never overflows the page regardless of aspect ratio.
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -22,7 +25,7 @@ from docx.shared import Inches, Pt
 from docx.text.paragraph import Paragraph
 
 from yt_digest import config
-from yt_digest.models import DigestResult, Screenshot, format_ts
+from yt_digest.models import DigestResult, Screenshot, format_ts, inline_pieces
 
 # --- regexes -----------------------------------------------------------------
 
@@ -32,7 +35,8 @@ _BULLET_RE = re.compile(r"^[-*]\s+(.*)")
 _IMAGE_MARKER = re.compile(
     r"\[\[IMAGE:\s*(\d+(?:\.\d+)?|\d+:\d{1,2}(?::\d{1,2})?)\s*\]\]"
 )
-_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+# Screenshots the summary never mentions; more than this is clutter.
+_MAX_EXTRA_VISUALS = 10
 
 
 def _parse_marker_ts(raw: str) -> float:
@@ -59,8 +63,11 @@ def _parse_marker_ts(raw: str) -> float:
 # --- main entry -------------------------------------------------------------
 
 
-def write_document(result: DigestResult) -> Path:
-    """Assemble the .docx and return the path it was saved to."""
+def write_document(result: DigestResult, pdf: bool | None = None) -> Path:
+    """Assemble the .docx and return the path it was saved to.
+
+    `pdf` overrides config.EXPORT_PDF.
+    """
     doc = Document()
     _set_base_styles(doc)
 
@@ -99,10 +106,8 @@ def write_document(result: DigestResult) -> Path:
         print(f"[document] primary file locked — saving to {output_path.name}")
         doc.save(output_path)
 
-    if config.EXPORT_PDF:
-        pdf_path = _export_pdf(output_path)
-        if pdf_path:
-            print(f"[document] PDF saved: {pdf_path}")
+    if config.EXPORT_PDF if pdf is None else pdf:
+        export_pdf(output_path)
 
     return output_path
 
@@ -189,13 +194,13 @@ def _add_hyperlink(para: Paragraph, url: str, text: str) -> None:
     para._p.append(hyperlink)
 
 
-def _add_runs_with_bold(para: Paragraph, text: str) -> None:
-    parts = _BOLD_RE.split(text)
-    for i, part in enumerate(parts):
-        if not part:
-            continue
-        run = para.add_run(part)
-        run.bold = (i % 2 == 1)
+def _add_styled_runs(para: Paragraph, text: str) -> None:
+    for piece, style in inline_pieces(text):
+        run = para.add_run(piece)
+        run.bold = style == "bold" or None  # None keeps the heading style
+        run.italic = style == "italic" or None
+        if style == "code":
+            run.font.name = "Consolas"
 
 
 def _find_nearest_screenshot(
@@ -231,6 +236,7 @@ def _embed_image(doc: Document, screenshot: Screenshot) -> None:
     width = min(max_w, max_h * aspect)
 
     doc.add_picture(str(screenshot.path), width=Inches(width))
+    doc.paragraphs[-1].paragraph_format.keep_with_next = True  # caption stays with it
     cap = doc.add_paragraph()
     cap.add_run(f"▲ {screenshot.caption or 'Screenshot'}").italic = True
     doc.add_paragraph()
@@ -261,15 +267,15 @@ def _render_markdown(
             heading_match = _HEADING_RE.match(text)
             if heading_match:
                 level = min(len(heading_match.group(1)), 3) + 1
-                doc.add_heading(heading_match.group(2), level=level)
+                _add_styled_runs(doc.add_heading(level=level), heading_match.group(2))
             else:
                 bullet_match = _BULLET_RE.match(text)
                 if bullet_match:
                     para = doc.add_paragraph(style="List Bullet")
-                    _add_runs_with_bold(para, bullet_match.group(1))
+                    _add_styled_runs(para, bullet_match.group(1))
                 else:
                     para = doc.add_paragraph()
-                    _add_runs_with_bold(para, text)
+                    _add_styled_runs(para, text)
 
         if marker_ts is not None:
             shot = _find_nearest_screenshot(by_llm_ts, marker_ts)
@@ -296,6 +302,9 @@ def _render_markdown(
             seen.add(key)
             unique.append(s)
 
+        if len(unique) > _MAX_EXTRA_VISUALS:
+            step = len(unique) / _MAX_EXTRA_VISUALS
+            unique = [unique[int(i * step)] for i in range(_MAX_EXTRA_VISUALS)]
         print(f"[document] {len(unique)} unplaced screenshots → Additional Visuals")
         doc.add_heading("Additional Visuals", level=1)
         for shot in unique:
@@ -310,37 +319,86 @@ def _slugify(text: str) -> str:
     return re.sub(r"[^\w\-]+", "_", text).strip("_")
 
 
-def _export_pdf(docx_path: Path) -> Path | None:
-    pdf_path = docx_path.with_suffix(".pdf")
+# Uses a private Word instance, so documents the user has open are untouched.
+# Prints the PID first: if Word hangs, only that process is ended.
+_WORD_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$before = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object Id)
+$word = New-Object -ComObject Word.Application
+Get-Process WINWORD | Where-Object { $before -notcontains $_.Id } |
+    Select-Object -First 1 | ForEach-Object { [Console]::Out.WriteLine($_.Id); [Console]::Out.Flush() }
+try {
+    $word.DisplayAlerts = 0
+    $doc = $word.Documents.Open($env:YTD_DOCX, $false, $true, $false)
+    $doc.ExportAsFixedFormat($env:YTD_PDF, 17)
+    $doc.Close([ref]0)
+} finally {
+    $word.Quit([ref]0)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word)
+}
+"""
+_WORD_TIMEOUT = 120
 
+
+def _pdf_with_word(docx_path: Path, pdf_path: Path) -> None:
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WORD_SCRIPT],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        env={**os.environ, "YTD_DOCX": str(docx_path), "YTD_PDF": str(pdf_path)},
+    )
     try:
-        from docx2pdf import convert  # type: ignore
-        convert(str(docx_path), str(pdf_path))
-        if pdf_path.exists():
-            return pdf_path
-    except Exception as e:  # noqa: BLE001
-        print(f"[document] docx2pdf failed ({type(e).__name__}: {e}); trying LibreOffice")
+        _, err = proc.communicate(timeout=_WORD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+        pid = out.strip().splitlines()[0] if out.strip() else ""
+        if pid.isdigit():
+            subprocess.run(
+                ["taskkill", "/F", "/PID", pid, "/FI", "IMAGENAME eq WINWORD.EXE"],
+                capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        raise RuntimeError(f"Word did not finish within {_WORD_TIMEOUT}s") from None
+    if proc.returncode:
+        raise RuntimeError((err.strip().splitlines() or ["Word failed"])[0])
 
+
+def export_pdf(docx_path: Path) -> Path | None:
+    """Convert with Microsoft Word or LibreOffice. None if neither works."""
+    docx_path = Path(docx_path).resolve()
+    pdf_path = docx_path.with_suffix(".pdf")
+    started = time.time()
+
+    def written() -> bool:
+        # An old PDF from an earlier run must not count as success.
+        return pdf_path.exists() and pdf_path.stat().st_mtime >= started - 2
+
+    converters = []
+    if sys.platform == "win32":
+        converters.append(("Word", lambda: _pdf_with_word(docx_path, pdf_path)))
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if soffice:
-        try:
-            subprocess.run(
-                [
-                    soffice,
-                    "--headless",
-                    "--convert-to", "pdf",
-                    "--outdir", str(docx_path.parent),
-                    str(docx_path),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=120,
-            )
-            if pdf_path.exists():
-                return pdf_path
-        except Exception as e:  # noqa: BLE001
-            print(f"[document] LibreOffice conversion failed: {e}")
+        converters.append(("LibreOffice", lambda: subprocess.run(
+            [soffice, "--headless", "--convert-to", "pdf",
+             "--outdir", str(docx_path.parent), str(docx_path)],
+            check=True, capture_output=True, timeout=120,
+        )))
 
-    print("[document] No PDF converter found. Install MS Word or LibreOffice, "
-          "or set EXPORT_PDF=false in .env")
+    for name, convert in converters:
+        try:
+            convert()
+            if written():
+                print(f"[document] PDF saved: {pdf_path}")
+                return pdf_path
+            print(f"[document] {name} wrote no PDF")
+        except Exception as e:  # noqa: BLE001 - try the next converter
+            print(f"[document] {name} could not make the PDF: {e}")
+
+    print("[document] No PDF made. It needs Microsoft Word or LibreOffice; "
+          "set EXPORT_PDF=false to skip it.")
     return None

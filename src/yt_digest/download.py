@@ -2,26 +2,35 @@
 
 """Download audio and video from YouTube.
 
-Two download modes:
-  - download_audio:     m4a only, for Whisper transcription (~25 MB / 2h)
-  - download_video_lowres: full video at <=480p, for scene detection (~400-900 MB / 2h)
-
-Both cache by video ID. Re-running with the same URL skips the download.
+Audio and video are fetched as separate native streams, so nothing has to be
+merged or converted and ffmpeg is not needed. Everything is cached by video ID;
+a cached video needs no network access at all.
 """
 from __future__ import annotations
 
+import copy
+import json
 import re
+import threading
+import urllib.parse
+import urllib.request
 from pathlib import Path
+from typing import Any, Callable
 
-import yt_dlp
-
-from yt_digest.config import CACHE_DIR
+from yt_digest import config
+from yt_digest.history import cache_file, read_json, write_json
 from yt_digest.models import VideoRef
 
+# Called with 0.0-1.0 while downloading. Raising from it aborts the download.
+DownloadHook = Callable[[float], None]
+
 _YT_URL_RE = re.compile(
-    r"(?:youtube\.com/(?:watch\?v=|shorts/|embed/)|youtu\.be/)"
-    r"([A-Za-z0-9_-]{11})"
+    r"(?:youtube\.com/(?:watch\?(?:[^#\s]*&)?v=|shorts/|embed/|live/)|youtu\.be/)"
+    r"([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])"
 )
+
+_info_cache: dict[str, dict] = {}
+_info_lock = threading.Lock()
 
 
 def extract_video_id(url: str) -> str:
@@ -31,150 +40,119 @@ def extract_video_id(url: str) -> str:
     return match.group(1)
 
 
-def _fetch_title(url: str) -> str | None:
-    with yt_dlp.YoutubeDL({"quiet": True, "skip_download": True}) as ydl:
-        info = ydl.extract_info(url, download=False)
-    return info.get("title")
+def _ydl(**opts):
+    import yt_dlp
 
-
-# --- audio (for transcription) -------------------------------------------------
-
-
-def download_audio(url: str) -> tuple[VideoRef, Path]:
-    """Download the best audio track as .m4a. Cached."""
-    video_id = extract_video_id(url)
-    cache_dir = CACHE_DIR / "audio"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    audio_path = cache_dir / f"{video_id}.m4a"
-
-    if audio_path.exists() and audio_path.stat().st_size > 0:
-        return VideoRef(video_id=video_id, url=url, title=_fetch_title(url)), audio_path
-
-    ydl_opts = {
-        "format": "m4a/bestaudio/best",
-        "outtmpl": str(cache_dir / "%(id)s.%(ext)s"),
-        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
+    return yt_dlp.YoutubeDL({
         "quiet": True,
         "no_warnings": True,
-        "concurrent_fragment_downloads": 4,
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-
-    if not audio_path.exists():
-        raise RuntimeError(
-            f"Audio download finished but {audio_path} not found. "
-            "Check that ffmpeg is on PATH."
-        )
-    return VideoRef(video_id=video_id, url=url, title=info.get("title")), audio_path
-
-
-# --- low-res video (for scene detection) ---------------------------------------
-
-
-def download_video_lowres(
-    url: str, max_height: int = 480
-) -> tuple[VideoRef, Path]:
-    """Download the full video at <=max_height for scene detection.
-
-    480p is deliberate: scene detection compares pixel-level differences between
-    frames, not text legibility. Quality only matters for the final screenshots,
-    which use a separate segment download at higher resolution.
-    """
-    video_id = extract_video_id(url)
-    cache_dir = CACHE_DIR / "video_lowres"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    video_path = cache_dir / f"{video_id}_{max_height}p.mp4"
-
-    if video_path.exists() and video_path.stat().st_size > 0:
-        return VideoRef(video_id=video_id, url=url, title=_fetch_title(url)), video_path
-
-    # Prefer best video <=max_height + best audio; fall back to any combined
-    # format <=max_height; final fallback to any best (some videos have no low
-    # resolutions available).
-    fmt = (
-        f"bv*[height<={max_height}]+ba"
-        f"/b[height<={max_height}]"
-        f"/bv*+ba/b"
-    )
-
-    ydl_opts = {
-        "format": fmt,
-        "outtmpl": str(cache_dir / f"{video_id}_%(height)sp.%(ext)s"),
-        "merge_output_format": "mp4",
-        "quiet": True,
-        "no_warnings": True,
-        "concurrent_fragment_downloads": 4,
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-
-    # yt-dlp's %(height)s may not survive if the chosen format had unknown height,
-    # so also glob for whatever it actually wrote.
-    candidates = sorted(cache_dir.glob(f"{video_id}_*.mp4"))
-    if not candidates:
-        candidates = sorted(cache_dir.glob(f"{video_id}_*"))
-    if not candidates:
-        raise RuntimeError(
-            f"Video download finished but no file matching {video_id}_* found "
-            f"in {cache_dir}."
-        )
-
-    actual = candidates[0]
-    if actual != video_path:
-        # Rename to the predictable name so cache hits work next time
-        actual.rename(video_path)
-
-    size_mb = video_path.stat().st_size / 1e6
-    print(f"[download] {video_path.name}  ({size_mb:.0f} MB)")
-    return VideoRef(video_id=video_id, url=url, title=info.get("title")), video_path
-
-def download_video_hires(url: str, max_height: int = 720) -> tuple[VideoRef, Path]:
-    """Download the full video at max_height for local frame extraction.
-
-    Intended for short videos where downloading the whole thing is cheaper than
-    many segment requests. Uses the same caching pattern as download_video_lowres.
-    """
-    video_id = extract_video_id(url)
-    cache_dir = CACHE_DIR / "video_hires"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    video_path = cache_dir / f"{video_id}_{max_height}p.mp4"
-
-    if video_path.exists() and video_path.stat().st_size > 0:
-        return VideoRef(video_id=video_id, url=url, title=_fetch_title(url)), video_path
-
-    fmt = (
-        f"bv*[height<={max_height}]+ba"
-        f"/b[height<={max_height}]"
-        f"/bv*+ba/b"
-    )
-    ydl_opts = {
-        "format": fmt,
-        "outtmpl": str(cache_dir / f"{video_id}_%(height)sp.%(ext)s"),
-        "merge_output_format": "mp4",
-        "quiet": True,
-        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
         "socket_timeout": 30,
         "retries": 3,
-        "noplaylist": True,
         "concurrent_fragment_downloads": 4,
-    }
+        "fixup": "never",
+        **opts,
+    })
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
 
-    candidates = sorted(cache_dir.glob(f"{video_id}_*.mp4"))
-    if not candidates:
-        candidates = sorted(cache_dir.glob(f"{video_id}_*"))
-    if not candidates:
-        raise RuntimeError(f"No file written for {video_id} in {cache_dir}")
+def fetch_info(url: str) -> dict[str, Any]:
+    """yt-dlp metadata, looked up once per video and shared by all downloads."""
+    video_id = extract_video_id(url)
+    with _info_lock:
+        if video_id not in _info_cache:
+            watch_url = f"https://www.youtube.com/watch?v={video_id}"
+            with _ydl(skip_download=True) as ydl:
+                info = ydl.extract_info(watch_url, download=False, process=False)
+            _info_cache.clear()  # stream URLs expire; keep only the current video
+            _info_cache[video_id] = info
+            write_json(cache_file("meta", video_id), {"title": info.get("title")})
+        return _info_cache[video_id]
 
-    actual = candidates[0]
-    if actual != video_path:
-        actual.rename(video_path)
 
-    size_mb = video_path.stat().st_size / 1e6
-    print(f"[download] {video_path.name}  ({size_mb:.0f} MB)")
-    return VideoRef(video_id=video_id, url=url, title=info.get("title")), video_path
+def _fetch_title(url: str) -> str | None:
+    """Title from disk, else YouTube's light oEmbed endpoint. Never raises."""
+    video_id = extract_video_id(url)
+    path = cache_file("meta", video_id)
+    meta = read_json(path)
+    if meta and meta.get("title"):
+        return meta["title"]
+    query = urllib.parse.urlencode(
+        {"format": "json", "url": f"https://www.youtube.com/watch?v={video_id}"}
+    )
+    try:
+        with urllib.request.urlopen(
+            f"https://www.youtube.com/oembed?{query}", timeout=10
+        ) as resp:
+            title = json.load(resp).get("title")
+    except (OSError, ValueError):
+        return None
+    if title:
+        write_json(path, {"title": title})
+    return title
+
+
+def _cached(folder: Path, stem: str) -> Path | None:
+    for path in sorted(folder.glob(f"{stem}.*")):
+        if path.suffix not in (".part", ".ytdl", ".tmp") and path.stat().st_size > 0:
+            return path
+    return None
+
+
+def _download(
+    url: str, kind: str, stem: str, fmt: str, hook: DownloadHook | None
+) -> tuple[VideoRef, Path]:
+    video_id = extract_video_id(url)
+    folder = Path(config.CACHE_DIR) / kind
+    folder.mkdir(parents=True, exist_ok=True)
+
+    path = _cached(folder, stem)
+    if path is None:
+        def on_progress(d: dict) -> None:
+            if hook:
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                hook(min(d.get("downloaded_bytes", 0) / total, 1.0) if total else 0.0)
+
+        opts = {
+            "format": fmt,
+            "outtmpl": str(folder / f"{stem}.%(ext)s"),
+            "progress_hooks": [on_progress],
+        }
+        info = fetch_info(url)
+        with _ydl(**opts) as ydl:
+            ydl.process_ie_result(copy.deepcopy(info), download=True)
+        path = _cached(folder, stem)
+        if path is None:
+            raise RuntimeError(f"Download finished but wrote no file for {stem}")
+        print(f"[download] {path.name}  ({path.stat().st_size / 1e6:.0f} MB)")
+
+    return VideoRef(video_id=video_id, url=url, title=_fetch_title(url)), path
+
+
+def download_audio(url: str, hook: DownloadHook | None = None) -> tuple[VideoRef, Path]:
+    """Download the best audio track in its native format. Cached."""
+    return _download(
+        url, "audio", extract_video_id(url), "ba[ext=m4a]/ba/b", hook
+    )
+
+
+def _video_format(max_height: int) -> str:
+    # Video only: the audio track is downloaded separately.
+    return (
+        f"bv*[height<={max_height}][ext=mp4]/bv*[height<={max_height}]"
+        f"/b[height<={max_height}]/bv*/b"
+    )
+
+
+def download_video_hires(
+    url: str, max_height: int = 720, hook: DownloadHook | None = None
+) -> tuple[VideoRef, Path]:
+    """Download the video track used for scene detection and screenshots."""
+    stem = f"{extract_video_id(url)}_{max_height}p"
+    return _download(url, "video_hires", stem, _video_format(max_height), hook)
+
+
+def download_video_lowres(url: str, max_height: int = 480) -> tuple[VideoRef, Path]:
+    """Low-resolution copy. The pipeline no longer needs it; kept for library users."""
+    stem = f"{extract_video_id(url)}_{max_height}p"
+    return _download(url, "video_lowres", stem, _video_format(max_height), None)

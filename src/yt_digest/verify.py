@@ -1,124 +1,84 @@
 # src/yt_digest/verify.py
 
-"""Verify frame bursts via a VLM provider. Keep the best frame per burst.
+"""Ask a vision model which captured frames are worth keeping.
 
-Caches verdicts to CACHE_DIR/verify/{video_id}.json so re-runs never pay twice.
+Verdicts are cached per provider and model in CACHE_DIR/verify/{video_id}.v2.json.
+Failed requests are never cached, so the next run tries them again.
 """
 from __future__ import annotations
 
 import io
-import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Callable
 
-from PIL import Image
-
+from yt_digest import config
 from yt_digest.capture import FrameBurst
-from yt_digest.config import CACHE_DIR
+from yt_digest.history import cache_file, read_json, write_json
 from yt_digest.models import Screenshot
 from yt_digest.providers import get_vlm_provider
 from yt_digest.providers.base import VLMProvider
 
-VLM_IMAGE_MAX_WIDTH = 400
+VLM_IMAGE_MAX_WIDTH = 640
+_GIVE_UP_AFTER = 3  # failures in a row, with no success, before stopping
 
-PROMPT = """You are reviewing 3 frames captured from the SAME moment in a technical video, at +2, +4, and +6 seconds after a timestamp. Pick the single best frame, or discard all three.
+PROMPT = """Decide if this video frame belongs in study notes.
 
-KEEP if any frame shows: code, a chart, a diagram, a slide with content text, a whiteboard, a terminal, a table, or a math formula.
-DISCARD if all frames are: an intro/outro card, a title card, a chapter number, a "welcome to" screen, a video thumbnail, a talking head, a transition, a loading state, mostly blank, or just a logo.
-When uncertain, DISCARD.
+keep: it shows code, a chart, a diagram, a slide with content, a whiteboard, a terminal, a table, or a formula.
+discard: it only shows a person talking, an intro, outro or title card, a logo, a transition, or a mostly blank screen.
+When uncertain, discard.
 
-Return JSON with exactly these fields:
-{
-  "verdict": "keep" or "discard",
-  "best_frame": 0, 1, or 2 (which frame is best; ignored if discard),
-  "description": "one short sentence describing what is on screen in the best frame"
-}"""
+Return JSON with exactly two fields:
+- verdict: "keep" or "discard"
+- description: what this frame shows, in under 15 words, naming the topic"""
 
 RESPONSE_SCHEMA = {
     "type": "object",
     "properties": {
         "verdict": {"type": "string", "enum": ["keep", "discard"]},
-        "best_frame": {"type": "integer"},
         "description": {"type": "string"},
     },
-    "required": ["verdict", "best_frame", "description"],
+    "required": ["verdict", "description"],
+    "additionalProperties": False,
 }
 
 
 def _downscale_bytes(path: Path) -> bytes:
-    img = Image.open(path)
-    if img.width > VLM_IMAGE_MAX_WIDTH:
-        new_h = int(img.height * VLM_IMAGE_MAX_WIDTH / img.width)
-        img = img.resize((VLM_IMAGE_MAX_WIDTH, new_h), Image.LANCZOS)
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85)
+    from PIL import Image
+
+    with Image.open(path) as img:
+        if img.width > VLM_IMAGE_MAX_WIDTH:
+            height = int(img.height * VLM_IMAGE_MAX_WIDTH / img.width)
+            img = img.resize((VLM_IMAGE_MAX_WIDTH, height), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.convert("RGB").save(buf, format="JPEG", quality=85)
     return buf.getvalue()
 
 
-def _cache_path(video_id: str) -> Path:
-    p = CACHE_DIR / "verify" / f"{video_id}.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    return p
-
-
-def _load_cache(video_id: str) -> dict:
-    p = _cache_path(video_id)
-    if not p.exists():
-        return {}
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _save_cache(video_id: str, cache: dict) -> None:
-    _cache_path(video_id).write_text(json.dumps(cache, indent=2), encoding="utf-8")
-
-
 def _is_fatal_error(e: Exception) -> bool:
-    """Only daily-limit and auth errors should abort the whole stage.
-
-    A single model hiccup (empty content, malformed JSON, transient timeout)
-    is a per-burst failure — skip it and continue.
-    """
+    """Bad keys, unknown models and exhausted quotas won't fix themselves."""
+    if getattr(e, "status_code", None) in (401, 403, 404, 429):
+        return True
     msg = str(e).lower()
-    fatal_markers = [
-        "daily token",
-        "rate limit",
-        "tpd", "tpm",
-        "invalid api key",
-        "authentication",
-        "unauthorized",
-        "401",
-        "quota",
-    ]
-    return any(m in msg for m in fatal_markers)
+    return any(m in msg for m in (
+        "rate limit", "quota", "invalid api key", "authentication", "unauthorized",
+    ))
 
 
-def _verify_one(provider: VLMProvider, burst: FrameBurst) -> Screenshot | None:
-    images = [_downscale_bytes(f) for f in burst.frames]
+def _workers(provider: VLMProvider) -> int:
+    if config.VLM_WORKERS:
+        return config.VLM_WORKERS
+    return 1 if provider.name == "ollama" else 4
 
-    try:
-        result = provider.classify_burst(images, PROMPT, RESPONSE_SCHEMA)
-    except Exception as e:  # noqa: BLE001
-        if _is_fatal_error(e):
-            raise RuntimeError(f"fatal provider error: {e}") from e
-        # Non-fatal — one burst failed, skip it
-        print(f"\n  [verify] skip {int(burst.candidate.timestamp)}s: {str(e)[:120]}")
+
+def _to_screenshot(burst: FrameBurst, entry: dict) -> Screenshot | None:
+    if entry.get("verdict") != "keep":
         return None
-
-    if result.get("verdict") != "keep":
-        return None
-
-    idx = int(result.get("best_frame", 0))
-    if not 0 <= idx < len(burst.frames):
-        idx = 0
-
     return Screenshot(
         timestamp=burst.candidate.timestamp,
         original_llm_ts=burst.candidate.original_llm_ts,
-        path=str(burst.frames[idx]),
-        caption=str(result.get("description", ""))[:200],
+        path=str(burst.frames[burst.best]),
+        caption=str(entry.get("description", ""))[:200],
         verified=True,
     )
 
@@ -127,90 +87,74 @@ def verify_all(
     bursts: list[FrameBurst],
     video_id: str,
     vlm_provider: VLMProvider | None = None,
+    warnings: list[str] | None = None,
+    on_progress: Callable[[float], None] | None = None,
 ) -> list[Screenshot]:
+    """Return the frames worth keeping. Problems are appended to `warnings`."""
     if not bursts:
         return []
-
     if vlm_provider is None:
         vlm_provider = get_vlm_provider()
 
-    print(f"[verify] using provider '{vlm_provider.name}'")
+    path = cache_file("verify", f"{video_id}.v2")
+    cache = read_json(path) or {}
+    prefix = f"{vlm_provider.name}|{getattr(vlm_provider, 'model', '')}"
 
-    cache = _load_cache(video_id)
-    verified: list[Screenshot] = []
+    def key(burst: FrameBurst) -> str:
+        return f"{prefix}|{burst.frames[burst.best].name}"
 
-    def verify_or_cache(burst: FrameBurst) -> tuple[Screenshot | None, bool]:
-        key = str(int(burst.candidate.timestamp))
-        if key in cache:
-            entry = cache[key]
-            if entry.get("verdict") == "keep":
-                idx = int(entry.get("best_frame", 0))
-                if not 0 <= idx < len(burst.frames):
-                    idx = 0
-                shot = Screenshot(
-                    timestamp=burst.candidate.timestamp,
-                    original_llm_ts=burst.candidate.original_llm_ts,
-                    path=str(burst.frames[idx]),
-                    caption=entry.get("description", "")[:200],
-                    verified=True,
-                )
-                return shot, True
-            return None, True
+    todo = [b for b in bursts if key(b) not in cache]
+    print(f"[verify] {len(todo)} frames to check with {prefix}, "
+          f"{len(bursts) - len(todo)} already cached")
 
-        shot = _verify_one(vlm_provider, burst)
-        # Only cache successful keep/discard — not transient failures
-        if shot is not None:
-            cache[key] = {
-                "verdict": "keep",
-                "best_frame": int(burst.frames.index(Path(shot.path))),
-                "description": shot.caption,
-                "provider": vlm_provider.name,
-            }
-        elif _had_no_exception(burst):
-            # We got a clean "discard" verdict from the model — cache it
-            cache[key] = {
-                "verdict": "discard",
-                "best_frame": 0,
-                "description": "",
-                "provider": vlm_provider.name,
-            }
-        return shot, False
-
-    completed = 0
-    cache_hits = 0
-
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {executor.submit(verify_or_cache, b): b for b in bursts}
+    failures = done = succeeded = 0
+    last_error = ""
+    pool = ThreadPoolExecutor(max_workers=_workers(vlm_provider))
+    try:
+        futures = {
+            pool.submit(
+                lambda b: vlm_provider.classify_burst(
+                    [_downscale_bytes(b.frames[b.best])], PROMPT, RESPONSE_SCHEMA
+                ), burst
+            ): burst
+            for burst in todo
+        }
         for future in as_completed(futures):
-            completed += 1
             burst = futures[future]
+            done += 1
             try:
-                shot, from_cache = future.result()
-                if from_cache:
-                    cache_hits += 1
-                if shot:
-                    tag = " (cached)" if from_cache else ""
-                    print(f"[verify] {completed}/{len(bursts)} KEEP{tag}")
-                    verified.append(shot)
-                else:
-                    print(f"[verify] {completed}/{len(bursts)} discard")
-            except RuntimeError as e:
-                print(f"\n[verify] ABORT: {e}")
-                break
-            except Exception as e:  # noqa: BLE001
-                print(f"[verify] {completed}/{len(bursts)} error: {type(e).__name__}: {e}")
+                answer = future.result()
+                if answer.get("verdict") not in ("keep", "discard"):
+                    raise ValueError(f"unexpected answer: {answer}")
+            except Exception as e:  # noqa: BLE001 - one bad frame must not end the run
+                failures += 1
+                last_error = str(e)[:200]
+                print(f"[verify] {done}/{len(todo)} failed: {last_error}")
+                if _is_fatal_error(e) or (not succeeded and failures >= _GIVE_UP_AFTER):
+                    print("[verify] stopping early")
+                    failures += len(todo) - done
+                    break
+            else:
+                succeeded += 1
+                cache[key(burst)] = {
+                    "verdict": answer["verdict"],
+                    "description": str(answer.get("description", "")),
+                }
+                print(f"[verify] {done}/{len(todo)} {answer['verdict']}")
+            if on_progress:
+                on_progress(done / len(todo))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+        if succeeded:
+            write_json(path, cache)
 
-    _save_cache(video_id, cache)
-    print(f"[verify] {len(verified)} kept, {cache_hits} from cache, "
-          f"{len(cache)} total cached")
+    if failures and warnings is not None:
+        warnings.append(
+            f"{failures} of {len(todo)} screenshot checks failed "
+            f"({prefix.replace('|', ' ')}): {last_error}"
+        )
 
-    verified.sort(key=lambda s: s.timestamp)
-    return verified
-
-
-def _had_no_exception(burst: FrameBurst) -> bool:
-    """Placeholder — always True. We infer "clean discard" from None + no error
-    because _verify_one only returns None either on a real discard or on a
-    skipped (non-fatal) error that already printed a message. The distinction
-    doesn't affect correctness — worst case we re-check the frame on next run."""
-    return True
+    shots = [_to_screenshot(b, cache[key(b)]) for b in bursts if key(b) in cache]
+    kept = sorted((s for s in shots if s), key=lambda s: s.timestamp)
+    print(f"[verify] {len(kept)} kept of {len(bursts)}")
+    return kept

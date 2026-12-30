@@ -3,10 +3,13 @@
 """Command-line interface: yt-digest <url> [options]."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markdown import Markdown
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     Progress,
@@ -35,6 +38,15 @@ def cli(
     ),
     no_screenshots: bool = typer.Option(
         False, "--no-screenshots", help="Skip screenshot capture (faster, no VLM)"
+    ),
+    quick: bool = typer.Option(
+        False, "--quick", "-q", help="Short summary only, in seconds (uses captions if available)"
+    ),
+    captions: bool = typer.Option(
+        False, "--captions", help="Use YouTube captions instead of Whisper when available"
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Ignore cached transcript and summary"
     ),
     whisper_model: str | None = typer.Option(
         None, "--whisper-model", help="Override WHISPER_MODEL from .env"
@@ -115,15 +127,21 @@ def cli(
                 url,
                 progress_callback=on_progress,
                 skip_screenshots=no_screenshots,
+                quick=quick,
+                captions=captions or None,
+                refresh=refresh,
             )
         except KeyboardInterrupt:
             console.print("\n[yellow]Interrupted by user[/yellow]")
             raise typer.Exit(130)
         except Exception as e:
-            console.print(f"\n[red]Error:[/red] {type(e).__name__}: {e}")
+            console.print(f"\n[red]Error:[/red] {type(e).__name__}: {escape(str(e))}")
             raise typer.Exit(1)
 
     console.print()
+    if quick:
+        console.print(Markdown(result.analysis.summary))
+        console.print()
     table = Table(show_header=False, box=None, padding=(0, 1))
     table.add_row("Title:", result.ref.title or result.ref.video_id)
     table.add_row("Duration:", f"{result.transcript.duration:.0f}s")
@@ -135,13 +153,23 @@ def cli(
 
     console.print(f"\n[green]✓[/green] Output: [cyan]{output_path.resolve()}[/cyan]")
 
+    for warning in result.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {escape(warning)}")
+
     pdf = output_path.with_suffix(".pdf")
-    if pdf.exists():
+    if pdf.exists() and not quick:
         console.print(f"[green]✓[/green] PDF:    [cyan]{pdf.resolve()}[/cyan]")
 
 
 def main() -> None:
     """Entry point. Wraps `cli` in Typer's single-command runner."""
+    # Windows gives redirected output an old encoding that can't hold "✓".
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            if stream.isatty():
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8")
     typer.run(cli)
 
 

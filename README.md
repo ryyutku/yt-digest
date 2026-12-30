@@ -13,6 +13,14 @@ yt-digest "https://www.youtube.com/watch?v=..."
 
 Output lands in `./output/` as both `.docx` and `.pdf`.
 
+Just want the gist? This prints a short summary in seconds:
+
+```bash
+yt-digest "https://www.youtube.com/watch?v=..." --quick
+```
+
+Prefer a window? Run `yt-digest-gui`, or use the [Windows app](#windows-app).
+
 ## Table of Contents
 
 - [What it produces](#what-it-produces)
@@ -25,6 +33,8 @@ Output lands in `./output/` as both `.docx` and `.pdf`.
 - [Whisper](#whisper)
 - [Output and caching](#output-and-caching)
 - [Command line](#command-line)
+- [Desktop app](#desktop-app)
+- [Windows app](#windows-app)
 - [Use as an MCP plugin](#use-as-an-mcp-plugin)
 - [Use as a Python library](#use-as-a-python-library)
 - [Caching and disk usage](#caching-and-disk-usage)
@@ -60,18 +70,16 @@ Python 3.10 or newer.
 
 | Tool | Why it's needed | Install |
 |---|---|---|
-| FFmpeg | Audio extraction, video frame capture, scene detection | `winget install ffmpeg` (Windows) · `brew install ffmpeg` (macOS) · `sudo apt install ffmpeg` (Linux) |
 | Deno | JavaScript runtime required by yt-dlp for YouTube challenge solving | `winget install deno` (Windows) · `brew install deno` (macOS) · `curl -fsSL https://deno.land/install.sh \| sh` (Linux) |
 | CUDA 12 runtime (optional, GPU only) | Faster Whisper transcription | `pip install nvidia-cublas-cu12 nvidia-cuda-runtime-cu12` |
 
 ### Verify installations
 
 ```bash
-ffmpeg -version    # any version works
 deno --version     # any version works
 ```
 
-If either command is missing, the pipeline will fail partway through. Install them before running yt-digest.
+FFmpeg is not needed.
 
 ---
 
@@ -121,30 +129,21 @@ The first run downloads the Whisper model (~1.6 GB for large-v3-turbo). This hap
 ```text
 YouTube URL
     │
-    ├─▶ yt-dlp (audio only)            ~25 MB
-    │       │
-    │       └─▶ faster-whisper         timestamped transcript
-    │               │
-    │               └─▶ LLM             summary + candidate key moments
+    ├─▶ audio ─▶ faster-whisper ─▶ LLM      summary + candidate key moments
+    │            (the model loads while the audio downloads)
     │
-    ├─▶ yt-dlp (480p, full video)      scene detection only
-    │       │
-    │       └─▶ ffmpeg                 timestamps of visual changes
-    │               │
-    │               └─▶ align           snap LLM guesses to real scene changes
+    ├─▶ 720p video ─▶ keyframe scan         timestamps of visual changes
+    │            (runs at the same time as the row above)
     │
-    ├─▶ yt-dlp (720p, 15s clips)       around each candidate
-    │       │
-    │       └─▶ ffmpeg                 3 frames per clip (+2s, +4s, +6s)
-    │               │
-    │               └─▶ VLM             keep / discard / caption each burst
+    ├─▶ align ─▶ frames ─▶ filter ─▶ VLM    keep / discard / caption
+    │            (blank and repeated pictures never reach the VLM)
     │
-    └─▶ python-docx                    .docx + .pdf
+    └─▶ python-docx                         .docx + .pdf
 ```
 
-**Why two downloads?** Scene detection needs the full timeline but only at 480p — detail doesn't matter, just pixel-level change. Final screenshots need text to be readable, so we pull 720p clips only around confirmed moments. This cuts the download from 2–5 GB to ~500 MB + 100 MB.
+**Why read three frames per moment?** The speaker says "here's the code" a few seconds before it appears. Three frames cover that window, and the most detailed one is sent to the vision model.
 
-**Why three frames per burst?** The LLM marks the verbal cue ("here's the code"), but the visual typically appears 2–5 seconds later. Three frames cover the timing window, and the VLM picks the best one — or discards all three if the visual was already gone.
+**Quick mode** uses the video's own captions when it has them and makes one short LLM call. It falls back to Whisper when there are no captions.
 
 ---
 
@@ -280,8 +279,9 @@ WHISPER_COMPUTE_TYPE=float16
 | Variable | Default | Options |
 |---|---|---|
 | `WHISPER_MODEL` | `large-v3-turbo` | tiny, base, small, medium, large-v3, large-v3-turbo |
-| `WHISPER_DEVICE` | `cuda` | cuda, cpu |
-| `WHISPER_COMPUTE_TYPE` | `float16` | float16 (GPU), int8 (CPU or low VRAM) |
+| `WHISPER_DEVICE` | `auto` | auto (GPU if usable, else CPU), cuda, cpu |
+| `WHISPER_COMPUTE_TYPE` | `auto` | auto, float16 (GPU), int8 (CPU or low VRAM) |
+| `PREFER_CAPTIONS` | `false` | true uses YouTube captions for full documents too: faster, less accurate |
 
 ### Model selection guide
 
@@ -319,6 +319,14 @@ EXPORT_PDF=true
 | `CACHE_DIR` | `./cache` | Audio, video, frames, and API responses |
 | `EXPORT_PDF` | `true` | Requires Microsoft Word (Windows) or LibreOffice |
 
+### Speed and limits
+
+| Variable | Default | Notes |
+|---|---|---|
+| `MAX_FRAME_CHECKS` | `40` | Most frames sent to the vision model per video. `0` = no limit |
+| `VLM_WORKERS` | by provider | Parallel image requests (1 for Ollama, otherwise 4) |
+| `ANALYZE_WORKERS` | by provider | Parallel text requests for long videos (1 for Groq and Ollama, otherwise 4) |
+
 Set EXPORT_PDF=false if you don't have Word or LibreOffice. You still get a .docx.
 
 ---
@@ -334,6 +342,9 @@ yt-digest <url> [options]
 | Flag | What it does |
 |---|---|
 | `-o`, `--output PATH` | Output directory for this run (overrides OUTPUT_DIR) |
+| `-q`, `--quick` | Short summary only: captions if available, no screenshots or PDF |
+| `--captions` | Use YouTube captions instead of Whisper when available |
+| `--refresh` | Ignore the cached transcript and summary |
 | `--no-screenshots` | Skip video download, capture, and VLM verification (fastest) |
 | `--whisper-model TEXT` | Override WHISPER_MODEL for this run |
 | `--llm-provider TEXT` | Override LLM_PROVIDER for this run |
@@ -364,9 +375,37 @@ yt-digest "https://youtube.com/watch?v=..." -o ./my-notes
 
 ---
 
+## Desktop app
+
+```bash
+yt-digest-gui
+```
+
+Paste a link, choose **Quick summary** or **Full document**, and read the result in the window. The summary appears as soon as it is ready, while screenshots are still being checked. Past digests are kept in the Library. Providers, models and keys are under Settings, each with a Test connection button.
+
+Settings are stored in `.yt-digest-gui.json` in your home folder. API keys are saved there as plain text.
+
+---
+
+## Windows app
+
+Build a version that runs without Python installed:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build_exe.ps1
+```
+
+The script sets up its own environment in `.venv-build`. The first build downloads the dependencies and can take half an hour. It runs at low priority, so other programs come first.
+
+This creates `dist-exe\yt-digest\` with `YT Digest.exe` (the app), `yt-digest.exe` (command line) and `yt-digest-mcp.exe` (MCP server). Keep the files in that folder together. Add `-CpuOnly` to leave out the NVIDIA libraries and make it much smaller.
+
+The packaged app saves to `yt-digest\` in your home folder and reads a `.env` placed next to the .exe. Deno is still needed for downloads.
+
+---
+
 ## Use as an MCP plugin
 
-yt-digest ships an MCP server that exposes one tool, digest_video. Once registered with an MCP-capable client, you can ask the client to generate a study guide and it will run yt-digest for you, then read the resulting PDF and teach from it.
+yt-digest ships an MCP server with two tools: summarize_video returns a quick summary as text, and digest_video makes the full document. Once registered with an MCP-capable client, you can ask the client to generate a study guide and it will run yt-digest for you, then read the resulting PDF and teach from it.
 
 This runs entirely on your machine. Nothing goes through a third-party server. Your API keys stay in your .env.
 
@@ -414,9 +453,9 @@ Same pattern — the command is yt-digest-mcp. Configure the client per its MCP 
 
 | Property | Value |
 |---|---|
-| Tool name | `digest_video` |
+| Tools | `summarize_video`, `digest_video` |
 | Input | `{ "url": "https://youtube.com/watch?v=..." }` |
-| Output | Absolute path to the generated PDF |
+| Output | The summary as markdown, or the absolute path to the generated PDF |
 
 The LLM client decides when to call it. You can ask for a summary, request it as a prelude to a deeper conversation, or just paste a URL and say "make this into a study guide."
 
@@ -480,6 +519,17 @@ def on_progress(stage: str, fraction: float) -> None:
 result, path = run(url, progress_callback=on_progress)
 ```
 
+Quick mode, cancelling, and getting the summary before the screenshots are done:
+
+```python
+import threading
+
+stop = threading.Event()  # call stop.set() from anywhere to cancel
+result, path = run(url, quick=True)
+result, path = run(url, cancel_event=stop, on_summary=lambda r: print(r.analysis.summary))
+print(result.warnings)  # e.g. screenshot checks that failed
+```
+
 Useful for building your own UI around yt-digest — the callback fires for each pipeline stage with a fraction from 0.0 to 1.0.
 
 ---
@@ -490,11 +540,13 @@ Every stage caches its output in CACHE_DIR:
 
 ```text
 cache/
-├── audio/             .m4a audio files (~25 MB per 2-hour video)
-├── video_lowres/      480p video for scene detection (~400–900 MB per 2-hour video)
-├── video_hires/       720p video for frame extraction (~500 MB per 2-hour video, videos ≤20 min only)
-├── frames/            3 JPEG frames per candidate (~30 KB each)
-└── verify/            VLM verdicts as JSON (a few KB per video)
+├── audio/             audio tracks (~25 MB per 2-hour video)
+├── video_hires/       720p video for scenes and screenshots
+├── frames/            3 JPEG frames per candidate
+├── transcripts/       transcripts as JSON
+├── analysis/          summaries, per model
+├── verify/            VLM verdicts, per model
+└── digests/           finished digests, shown in the app's Library
 ```
 
 Re-running the same video costs zero API tokens. Every stage checks the cache first. This means:
@@ -502,6 +554,7 @@ Re-running the same video costs zero API tokens. Every stage checks the cache fi
 - **First run:** full cost.
 - **Second run, same video:** near-instant, zero API calls.
 - **Change the LLM model only:** only the analysis stage re-runs.
+- **Failed requests** are never cached, so running again retries them.
 
 ### Clearing the cache
 
@@ -512,40 +565,16 @@ Delete subfolders of cache/ selectively:
 rm -rf cache/
 
 # Clear only video files (keeps transcripts and verification)
-rm -rf cache/video_lowres/ cache/video_hires/ cache/frames/
+rm -rf cache/video_hires/ cache/frames/
 ```
 
 ### Disk usage
 
-A 2-hour video uses ~1.5 GB of cache. If you process many videos, cache/video_lowres/ and cache/video_hires/ grow fastest. They're safe to delete at any time — the next run redownloads them.
+`cache/video_hires/` grows fastest. It is safe to delete at any time — the next run downloads what it needs. Version 0.1 also filled `cache/video_lowres/`, which is no longer used and can be deleted.
 
 ---
 
 ## Troubleshooting
-
-### ffmpeg: command not found or FileNotFoundError: [WinError 2] The system cannot find the file specified
-
-FFmpeg isn't on your PATH.
-
-**Windows:**
-
-```bash
-winget install ffmpeg
-```
-
-**macOS:**
-
-```bash
-brew install ffmpeg
-```
-
-**Linux:**
-
-```bash
-sudo apt install ffmpeg
-```
-
-Verify with ffmpeg -version. If that fails, FFmpeg isn't installed correctly — don't continue.
 
 ### WARNING: [youtube] No supported JavaScript runtime could be found
 
@@ -654,7 +683,7 @@ Common causes:
 
 - --no-screenshots flag was used.
 - All VLM verdicts were "discard" (video is a talking-head shot, or has very few visual moments).
-- VLM API key is invalid — check the log for AuthenticationError.
+- The vision model failed. The app and CLI show a warning with the reason. Very small models such as moondream often give unusable answers; `qwen2.5vl:3b` works well.
 - The [[IMAGE: ...]] markers in the summary didn't match any verified screenshot — check the log for [document] X unplaced screenshots → Additional Visuals. If X > 0, those screenshots appear at the end of the document instead of inline.
 
 ---
@@ -681,6 +710,6 @@ Running a hosted service that downloads any video a user requests is the riskies
 
 ## License
 
-MIT — see [LICENSE](https://license/).
+MIT — see [LICENSE](LICENSE).
 
 You can use `yt-digest` in commercial products, modify it, redistribute it — just keep the copyright notice.

@@ -1,41 +1,33 @@
 # src/yt_digest/capture.py
 
-"""Extract multi-frame bursts at candidate timestamps.
+"""Extract frames at candidate timestamps and drop the ones not worth checking.
 
-Strategy depends on video length:
-  - Short videos (<= 20 min): download full 720p once, extract frames via
-    local ffmpeg seeks. One yt-dlp call, ~80 fast frame extractions.
-  - Long videos (> 20 min): download per-candidate segments. More yt-dlp
-    calls, but avoids pulling a multi-GB file for a 2-hour video.
-
-Frames are persisted to CACHE_DIR/frames/{video_id}/. If a frame already
-exists on disk, it's reused — re-runs skip re-extraction.
+The spoken cue usually comes a few seconds before the visual, so three frames
+are read per candidate and the most detailed one is kept as `best`. Blank and
+near-identical pictures are removed here, before any vision model sees them.
 """
 from __future__ import annotations
 
-import shutil
-import subprocess
-import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
-import yt_dlp
-from yt_dlp.utils import download_range_func
-
+from yt_digest import config
 from yt_digest.align import AlignedCandidate
-from yt_digest.config import CACHE_DIR
 from yt_digest.download import download_video_hires
 
-FULL_DOWNLOAD_THRESHOLD = 60 * 60  # seconds — 60 min
-SEGMENT_BEFORE = 2.0
-SEGMENT_AFTER = 10.0
 FRAME_OFFSETS = (2.0, 4.0, 6.0)
+_WORKERS = 4
+_BLANK_STD = 6.0  # grey-level spread below this is an empty screen
+_SAME_CELLS = 0.005  # fraction of a 48x27 thumbnail that may differ
 
 
 @dataclass
 class FrameBurst:
     candidate: AlignedCandidate
     frames: list[Path]
+    best: int = 0  # index of the most detailed frame
 
 
 def _frame_paths(frames_dir: Path, candidate: AlignedCandidate) -> list[Path]:
@@ -45,79 +37,86 @@ def _frame_paths(frames_dir: Path, candidate: AlignedCandidate) -> list[Path]:
     ]
 
 
-def _extract_frame(video: Path, timestamp: float, out_path: Path) -> None:
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-ss", f"{timestamp}",
-            "-i", str(video),
-            "-frames:v", "1",
-            "-q:v", "2",
-            str(out_path),
-        ],
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
-    if not out_path.exists() or out_path.stat().st_size == 0:
-        raise RuntimeError(f"ffmpeg wrote empty frame at {timestamp}s")
+def _extract(
+    video: Path,
+    candidates: list[AlignedCandidate],
+    frames_dir: Path,
+    check: Callable[[], None] | None,
+) -> list[FrameBurst]:
+    """Read frames for a time-ordered slice of candidates with one decoder."""
+    import av
 
-
-def _burst_from_full_video(
-    video: Path, candidate: AlignedCandidate, frames_dir: Path
-) -> FrameBurst:
-    paths = _frame_paths(frames_dir, candidate)
-    if all(p.exists() and p.stat().st_size > 0 for p in paths):
-        return FrameBurst(candidate, paths)  # cache hit
-
-    for offset, out_path in zip(FRAME_OFFSETS, paths):
-        _extract_frame(video, candidate.timestamp + offset, out_path)
-    return FrameBurst(candidate, paths)
-
-
-def _download_segment(url: str, start: float, end: float, out_base: Path) -> Path:
-    fmt = "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
-    ydl_opts = {
-        "format": fmt,
-        "outtmpl": str(out_base) + ".%(ext)s",
-        "download_ranges": download_range_func(None, [(start, end)]),
-        # force_keyframes_at_cuts removed — it downloads extra data and slows
-        # each segment down significantly without improving our frame quality
-        "quiet": True,
-        "no_warnings": True,
-        "socket_timeout": 30,
-        "retries": 3,
-        "noplaylist": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-
-    matches = list(out_base.parent.glob(out_base.name + ".*"))
-    if not matches:
-        raise RuntimeError(f"Segment download wrote no file at {out_base}")
-    return matches[0]
-
-
-def _burst_from_segment(
-    url: str, candidate: AlignedCandidate, frames_dir: Path
-) -> FrameBurst:
-    paths = _frame_paths(frames_dir, candidate)
-    if all(p.exists() and p.stat().st_size > 0 for p in paths):
-        return FrameBurst(candidate, paths)  # cache hit
-
-    tmp_dir = Path(tempfile.mkdtemp(prefix="yt_digest_seg_"))
+    bursts: list[FrameBurst] = []
+    container = None
     try:
-        seg_start = max(0, candidate.timestamp - SEGMENT_BEFORE)
-        seg_end = candidate.timestamp + SEGMENT_AFTER
-        seg_base = tmp_dir / f"seg_{int(candidate.timestamp)}"
-        segment = _download_segment(url, seg_start, seg_end, seg_base)
-
-        for offset, out_path in zip(FRAME_OFFSETS, paths):
-            frame_ts = candidate.timestamp + offset - seg_start
-            _extract_frame(segment, frame_ts, out_path)
-        return FrameBurst(candidate, paths)
+        for cand in candidates:
+            if check:
+                check()
+            paths = _frame_paths(frames_dir, cand)
+            if not all(p.exists() and p.stat().st_size > 0 for p in paths):
+                if container is None:
+                    container = av.open(str(video))
+                    container.streams.video[0].thread_type = "AUTO"
+                stream = container.streams.video[0]
+                pending = list(zip(FRAME_OFFSETS, paths))
+                first = cand.timestamp + FRAME_OFFSETS[0]
+                container.seek(int(first / stream.time_base), stream=stream)
+                for frame in container.decode(stream):
+                    while pending and (frame.time or 0) >= cand.timestamp + pending[0][0]:
+                        frame.to_image().save(pending.pop(0)[1], quality=90)
+                    if not pending:
+                        break
+                if pending:
+                    continue  # ran past the end of the video
+            bursts.append(FrameBurst(cand, paths))
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if container is not None:
+            container.close()
+    return bursts
+
+
+def _filter(bursts: list[FrameBurst]) -> list[FrameBurst]:
+    """Pick each burst's best frame; drop blank and repeated pictures."""
+    import numpy as np
+    from PIL import Image
+
+    kept: list[FrameBurst] = []
+    seen: list = []
+    for burst in bursts:
+        scores = []
+        for path in burst.frames:
+            with Image.open(path) as img:
+                grey = np.asarray(img.convert("L").resize((320, 180)), dtype=np.int16)
+            detail = np.abs(np.diff(grey, axis=1)).mean() + np.abs(np.diff(grey, axis=0)).mean()
+            scores.append((float(detail), float(grey.std())))
+        burst.best = max(range(len(scores)), key=lambda i: scores[i][0])
+        if scores[burst.best][1] < _BLANK_STD:
+            continue
+        with Image.open(burst.frames[burst.best]) as img:
+            thumb = np.asarray(img.convert("L").resize((48, 27)), dtype=np.int16)
+        if any((np.abs(thumb - other) > 12).mean() < _SAME_CELLS for other in seen):
+            continue
+        seen.append(thumb)
+        kept.append(burst)
+    return kept
+
+
+def _limit(bursts: list[FrameBurst], limit: int) -> list[FrameBurst]:
+    """Keep moments the LLM pointed at first, then spread the rest over time."""
+    if limit <= 0 or len(bursts) <= limit:
+        return bursts
+    named = [b for b in bursts if b.candidate.original_llm_ts is not None]
+    others = sorted(
+        (b for b in bursts if b.candidate.original_llm_ts is None),
+        key=lambda b: b.candidate.timestamp,
+    )
+
+    def spread(items: list[FrameBurst], n: int) -> list[FrameBurst]:
+        return [items[i * len(items) // n] for i in range(n)] if n > 0 else []
+
+    if len(named) >= limit:
+        return spread(sorted(named, key=lambda b: b.candidate.timestamp), limit)
+    return named + spread(others, limit - len(named))
 
 
 def capture_all(
@@ -125,41 +124,42 @@ def capture_all(
     video_id: str,
     candidates: list[AlignedCandidate],
     duration: float,
+    video_path: Path | None = None,
+    check: Callable[[], None] | None = None,
 ) -> list[FrameBurst]:
-    """Extract frame bursts for every candidate."""
-    frames_dir = CACHE_DIR / "frames" / video_id
-    frames_dir.mkdir(parents=True, exist_ok=True)
-
-    use_full = duration <= FULL_DOWNLOAD_THRESHOLD
-    mode = f"full download (video is {duration/60:.0f} min)" if use_full else "segment download"
-
-    print(f"[capture] mode: {mode}")
-    print(f"[capture] {len(candidates)} candidates")
-
-    full_video: Path | None = None
-    if use_full:
-        print("[capture] downloading full 720p video (one-time)...")
-        _, full_video = download_video_hires(url)
-
-    bursts: list[FrameBurst] = []
-    # Skip candidates that are too close to the end of the video.
-    # Frame offsets go up to +6s, so anything within ~10s of end will fail.
-    safe_cutoff = max(0.0, duration - 10.0)
-    candidates = [c for c in candidates if c.timestamp < safe_cutoff]
-    if not candidates:
+    """Extract frames for every candidate and return those worth verifying."""
+    # Frames are read up to 6s after a candidate, so skip the very end.
+    usable = [c for c in candidates if c.timestamp < max(0.0, duration - 10.0)]
+    if not usable:
         print("[capture] no candidates within safe timestamp range")
         return []
 
-    for i, cand in enumerate(candidates, 1):
-        print(f"[capture] {i}/{len(candidates)} at {cand.timestamp:.0f}s ...", end=" ", flush=True)
-        try:
-            if use_full and full_video is not None:
-                burst = _burst_from_full_video(full_video, cand, frames_dir)
-            else:
-                burst = _burst_from_segment(url, cand, frames_dir)
-            bursts.append(burst)
-            print("ok")
-        except Exception as e:  # noqa: BLE001
-            print(f"FAILED: {type(e).__name__}: {e}")
+    if video_path is None:
+        _, video_path = download_video_hires(url)
+    frames_dir = Path(config.CACHE_DIR) / "frames" / video_id
+    frames_dir.mkdir(parents=True, exist_ok=True)
 
-    return bursts
+    # Two candidates in the same second share frame files; keep the first,
+    # which is the higher-confidence one.
+    unique: dict[int, AlignedCandidate] = {}
+    for cand in usable:
+        unique.setdefault(int(cand.timestamp), cand)
+    ordered = [unique[k] for k in sorted(unique)]
+
+    size = -(-len(ordered) // _WORKERS)
+    slices = [ordered[i:i + size] for i in range(0, len(ordered), size)]
+    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        parts = list(pool.map(
+            lambda part: _extract(video_path, part, frames_dir, check), slices
+        ))
+
+    # Back to confidence order, so a repeat never displaces an LLM moment.
+    rank = {id(c): i for i, c in enumerate(usable)}
+    bursts = sorted((b for p in parts for b in p), key=lambda b: rank[id(b.candidate)])
+    distinct = _filter(bursts)
+    chosen = _limit(distinct, config.MAX_FRAME_CHECKS)
+    print(
+        f"[capture] {len(candidates)} candidates -> {len(distinct)} distinct "
+        f"-> {len(chosen)} to check"
+    )
+    return chosen

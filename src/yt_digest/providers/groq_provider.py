@@ -18,7 +18,7 @@ class GroqLLMProvider:
     def __init__(self, api_key: str, model: str = "openai/gpt-oss-120b"):
         if not api_key:
             raise ValueError("GroqLLMProvider requires an api_key")
-        self.client = Groq(api_key=api_key)
+        self.client = Groq(api_key=api_key, max_retries=4)
         self.model = model
 
     def generate_json(
@@ -64,7 +64,7 @@ class GroqVLMProvider:
     def __init__(self, api_key: str, model: str = "qwen/qwen3.8-27b"):
         if not api_key:
             raise ValueError("GroqVLMProvider requires an api_key")
-        self.client = Groq(api_key=api_key)
+        self.client = Groq(api_key=api_key, max_retries=4)
         self.model = model
 
     def classify_burst(

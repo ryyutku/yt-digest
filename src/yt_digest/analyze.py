@@ -12,11 +12,14 @@ TPM (tokens-per-minute) limit, not its context window. Groq free tier caps at
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from yt_digest import config
+from yt_digest.history import cache_file, read_json, write_json
 from yt_digest.models import Analysis, KeyMoment, Transcript, TranscriptSegment, format_ts
 from yt_digest.providers import get_llm_provider
 from yt_digest.providers.base import LLMProvider
@@ -27,6 +30,13 @@ CHUNK_OVERLAP_SECONDS = 15
 
 CHUNK_MAX_TOKENS = 4000
 COMPOSE_MAX_TOKENS = 2000
+QUICK_MAX_TOKENS = 2000
+QUICK_LINE_SECONDS = 20  # quick mode joins short transcript lines to save tokens
+
+PROMPT_VERSION = 2  # bump when prompts change, so cached answers are redone
+
+# Hosted providers with large limits. The config defaults apply to the others.
+_LARGE_LIMITS = {"anthropic", "gemini", "openai-compat"}
 
 _SYSTEM_PROMPT = (
     "You are an expert technical summarizer analyzing a YouTube video transcript. "
@@ -93,22 +103,121 @@ COMPOSE_SCHEMA: dict[str, Any] = {
 # --- Public entry point ---
 
 
+def _limits(provider_name: str) -> tuple[int, int]:
+    """(largest single call, target chunk size), in characters."""
+    if provider_name in _LARGE_LIMITS and not config.ANALYZE_LIMITS_SET:
+        return 80000, 50000
+    return config.ANALYZE_MAX_SINGLE_CHARS, config.ANALYZE_CHUNK_TARGET_CHARS
+
+
+def _workers(provider_name: str) -> int:
+    if config.ANALYZE_WORKERS:
+        return config.ANALYZE_WORKERS
+    return 4 if provider_name in _LARGE_LIMITS else 1
+
+
 def analyze(
     transcript: Transcript,
     llm_provider: LLMProvider | None = None,
+    quick: bool = False,
+    refresh: bool = False,
 ) -> Analysis:
+    """Summarize a transcript. `quick` gives a short summary in one small answer.
+
+    Answers are cached by transcript, model and prompt; `refresh` ignores the cache.
+    """
     if llm_provider is None:
         llm_provider = get_llm_provider()
 
-    text_len = len(transcript.as_text(with_timestamps=True))
+    model = getattr(llm_provider, "model", None)
+    body = transcript.as_prompt(QUICK_LINE_SECONDS if quick else 0)
+    # A custom provider without a model name can't be told apart, so isn't cached.
+    path = None
+    if model:
+        identity = f"{PROMPT_VERSION}|{quick}|{llm_provider.name}|{model}|{body}"
+        path = cache_file("analysis", hashlib.sha256(identity.encode()).hexdigest()[:32])
+        cached = None if refresh else read_json(path)
+        if cached:
+            print("[analyze] using cached summary")
+            return Analysis(**cached)
+
     print(
         f"[analyze] using provider '{llm_provider.name}' "
-        f"({text_len:,} chars, {transcript.duration / 60:.1f} min)"
+        f"({len(body):,} chars, {transcript.duration / 60:.1f} min)"
+    )
+    max_single, chunk_target = _limits(llm_provider.name)
+    if quick:
+        analysis = _analyze_quick(transcript, llm_provider, max_single)
+    elif len(body) <= max_single:
+        analysis = _analyze_single(transcript, llm_provider)
+    else:
+        analysis = _analyze_chunked(transcript, llm_provider, chunk_target)
+
+    if path:
+        write_json(path, analysis.model_dump())
+    return analysis
+
+
+# --- Quick path ---
+
+
+def _analyze_quick(
+    transcript: Transcript, provider: LLMProvider, max_chars: int
+) -> Analysis:
+    parts = _split_into_chunks(transcript, max_chars, QUICK_LINE_SECONDS)
+    if len(parts) == 1:
+        return _validate_full(_ask_quick(parts[0], provider, ""), transcript)
+
+    print(f"[analyze] long video: summarizing {len(parts)} parts")
+    notes = _map(
+        lambda i: _ask_quick(parts[i], provider, f" This is part {i + 1} of {len(parts)}."),
+        len(parts), provider,
+    )
+    moments = [m for n in notes for m in _parse_moments(n.get("key_moments"), transcript.duration)]
+    combined = provider.generate_json(
+        system_prompt=_COMPOSE_SYSTEM,
+        user_prompt=(
+            "These are notes on consecutive parts of one video. Merge them into one "
+            f"summary of the whole video.\n{_QUICK_FORMAT}\nFor key_moments return an "
+            "empty list.\n\nNOTES:\n"
+            + "\n\n".join(str(n.get("summary", "")) for n in notes)
+        ),
+        schema=ANALYSIS_SCHEMA,
+        max_tokens=QUICK_MAX_TOKENS,
+    )
+    analysis = _validate_full(combined, transcript)
+    analysis.key_moments = _dedupe_moments(moments, transcript.duration)
+    return analysis
+
+
+_QUICK_FORMAT = """
+summary: markdown, 120-250 words in total:
+- one short paragraph with the main point of the video
+- then "## Key points" with 4-8 bullets, each one concrete fact, step or argument
+Use only what the transcript says. Keep technical terms exactly as spoken.
+themes: 3-5 short topic labels."""
+
+
+def _ask_quick(part: Transcript, provider: LLMProvider, note: str) -> dict[str, Any]:
+    return provider.generate_json(
+        system_prompt=_SYSTEM_PROMPT,
+        user_prompt=(
+            f"Summarize this video transcript for someone deciding what to take from it.{note}\n"
+            "Each line starts with its time in [seconds].\n"
+            f"{_QUICK_FORMAT}\n"
+            "key_moments: the 3-6 parts most worth watching. timestamp in seconds, title of "
+            "3-8 words, reason in one short sentence, cue_strength \"strong\".\n\n"
+            f"TRANSCRIPT:\n{part.as_prompt(QUICK_LINE_SECONDS)}"
+        ),
+        schema=ANALYSIS_SCHEMA,
+        max_tokens=QUICK_MAX_TOKENS,
     )
 
-    if text_len <= MAX_SINGLE_CALL_CHARS:
-        return _analyze_single(transcript, llm_provider)
-    return _analyze_chunked(transcript, llm_provider)
+
+def _map(fn, count: int, provider: LLMProvider) -> list:
+    """Run fn(0..count-1), in parallel where the provider allows it, in order."""
+    with ThreadPoolExecutor(max_workers=_workers(provider.name)) as pool:
+        return list(pool.map(fn, range(count)))
 
 
 # --- Single-call path ---
@@ -125,11 +234,11 @@ def _analyze_single(transcript: Transcript, provider: LLMProvider) -> Analysis:
 
 
 def _build_single_prompt(transcript: Transcript) -> str:
-    body = transcript.as_text(with_timestamps=True)
+    body = transcript.as_prompt()
     duration_min = transcript.duration / 60
     return f"""Analyze this transcript from a {duration_min:.0f}-minute video.
 
-Each transcript line is prefixed with [HH:MM:SS].
+Each transcript line is prefixed with its start time in [seconds].
 
 ## SUMMARY REQUIREMENTS
 
@@ -151,12 +260,11 @@ Rules:
 
 Insert one marker per visual concept, minimum 6 total.
 
-Format — the timestamp MUST be DECIMAL SECONDS (not HH:MM:SS):
+Format — the timestamp is in SECONDS, as in the transcript:
 
     [[IMAGE: 618.0]]
 
 The value MUST exactly match a timestamp from your key_moments list.
-NOT "[[IMAGE: 0:10:18]]" — that's wrong. Use "[[IMAGE: 618.0]]" — decimal only.
 
 ## THEMES
 
@@ -167,7 +275,7 @@ NOT "[[IMAGE: 0:10:18]]" — that's wrong. Use "[[IMAGE: 618.0]]" — decimal on
 Every moment where the speaker's language suggests something appeared on
 screen. No upper limit.
 
-- timestamp: DECIMAL SECONDS (e.g. 618.0, not "0:10:18")
+- timestamp: seconds, as in the transcript (e.g. 618.0)
 - title: 3-8 word label
 - reason: what you think is on screen
 - cue_strength: "strong" | "weak" | "implied"
@@ -181,37 +289,37 @@ TRANSCRIPT:
 # --- Chunked path ---
 
 
-def _analyze_chunked(transcript: Transcript, provider: LLMProvider) -> Analysis:
-    chunks = _split_into_chunks(transcript, CHUNK_TARGET_CHARS)
+def _analyze_chunked(
+    transcript: Transcript, provider: LLMProvider, chunk_target: int
+) -> Analysis:
+    chunks = _split_into_chunks(transcript, chunk_target)
     if len(chunks) <= 1:
         return _analyze_single(transcript, provider)
 
     print(
         f"[analyze] transcript too long, splitting into {len(chunks)} chunks "
-        f"(target {CHUNK_TARGET_CHARS:,} chars each)"
+        f"(target {chunk_target:,} chars each)"
     )
 
     partials: list[dict[str, Any]] = []
     all_moments: list[KeyMoment] = []
     all_themes: list[str] = []
 
-    for i, chunk in enumerate(chunks):
-        start_ts = chunk.segments[0].start if chunk.segments else 0
-        end_ts = chunk.segments[-1].end if chunk.segments else 0
+    def run_chunk(i: int) -> list[dict[str, Any]]:
+        chunk = chunks[i]
         print(
             f"[analyze] chunk {i + 1}/{len(chunks)}: "
-            f"{format_ts(start_ts)} -> {format_ts(end_ts)}"
+            f"{format_ts(chunk.segments[0].start)} -> {format_ts(chunk.segments[-1].end)}"
         )
+        return _analyze_chunk_recursive(chunk, provider, i + 1, split_depth=0, retry=0)
 
-        for partial in _analyze_chunk_recursive(
-            chunk, provider, i + 1, split_depth=0, retry=0
-        ):
+    for group in _map(run_chunk, len(chunks), provider):
+        for partial in group:
             partials.append(partial)
             all_moments.extend(partial["moments"])
             for t in partial["themes"]:
                 if t not in all_themes:
                     all_themes.append(t)
-# --
 
     print(f"[analyze] composing final summary from {len(partials)} partials")
 
@@ -252,8 +360,6 @@ def _analyze_chunked(transcript: Transcript, provider: LLMProvider) -> Analysis:
         parts.append(f"## Key Takeaways\n\n{takeaways_md}")
     final_summary = "\n\n".join(parts)
 
-    # --
-
     deduped = _dedupe_moments(all_moments, transcript.duration)
     marker_count = len(re.findall(r"\[\[IMAGE:", final_summary))
     print(
@@ -280,7 +386,7 @@ def _analyze_chunk_recursive(
     try:
         raw = provider.generate_json(
             system_prompt=_SYSTEM_PROMPT,
-            user_prompt=_build_chunk_prompt(chunk, chunk_index, chunk.duration),
+            user_prompt=_build_chunk_prompt(chunk, chunk_index),
             schema=CHUNK_ANALYSIS_SCHEMA,
             max_tokens=CHUNK_MAX_TOKENS,
         )
@@ -430,8 +536,8 @@ def _salvage_failed_generation(e: Exception) -> dict[str, Any] | None:
         return None
 
 
-def _build_chunk_prompt(chunk: Transcript, index: int, chunk_duration: float) -> str:
-    body = chunk.as_text(with_timestamps=True)
+def _build_chunk_prompt(chunk: Transcript, index: int) -> str:
+    body = chunk.as_prompt()
     start_ts = chunk.segments[0].start if chunk.segments else 0
     end_ts = chunk.segments[-1].end if chunk.segments else 0
     return f"""Analyze this transcript chunk from a longer video.
@@ -451,12 +557,9 @@ For each concept or step:
 
 One marker per visual concept, minimum 2 per chunk.
 
-CRITICAL: timestamps MUST be DECIMAL SECONDS, not HH:MM:SS.
+Format, with the timestamp in seconds as in the transcript:  [[IMAGE: 618.0]]
 
-Correct:  [[IMAGE: 618.0]]
-Wrong:    [[IMAGE: 0:10:18]]
-
-The decimal value MUST exactly match a timestamp from your key_moments list.
+The value MUST exactly match a timestamp from your key_moments list.
 Place each marker on its own line, on its own paragraph.
 
 ## THEMES
@@ -465,10 +568,10 @@ Place each marker on its own line, on its own paragraph.
 
 ## KEY MOMENTS
 
-Every visual moment in this chunk. Timestamps are absolute DECIMAL SECONDS
-measured from video start (0 to {int(chunk_duration)} for this chunk).
+Every visual moment in this chunk. Each transcript line starts with its time in
+[seconds] from the start of the video; this chunk covers {start_ts:.0f} to {end_ts:.0f}.
 
-- timestamp: decimal seconds (e.g. 618.0, not "0:10:18")
+- timestamp: seconds, between {start_ts:.0f} and {end_ts:.0f}
 - title: 3-8 word label
 - reason: what you think is on screen
 - cue_strength: "strong" | "weak" | "implied"
@@ -499,10 +602,19 @@ WALKTHROUGH SECTIONS:
 # --- Chunking ---
 
 
-def _split_into_chunks(transcript: Transcript, target_chars: int) -> list[Transcript]:
+def _split_into_chunks(
+    transcript: Transcript, target_chars: int, line_seconds: float = 0
+) -> list[Transcript]:
     segments = transcript.segments
     if not segments:
         return [transcript]
+
+    # Measured on the text actually sent, then applied per segment.
+    raw_chars = sum(len(s.text) + 20 for s in segments)
+    actual_chars = len(transcript.as_prompt(line_seconds))
+    if actual_chars <= target_chars:
+        return [transcript]
+    target_chars = int(target_chars * raw_chars / actual_chars)
 
     chunks: list[Transcript] = []
     current: list[TranscriptSegment] = []
