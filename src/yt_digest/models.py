@@ -8,7 +8,6 @@ If a function returns a plain dict, something has gone wrong.
 from __future__ import annotations
 
 from datetime import timedelta
-from pathlib import Path
 
 from typing import Literal
 
@@ -48,6 +47,21 @@ class Transcript(BaseModel):
             f"[{format_ts(s.start)}] {s.text.strip()}" for s in self.segments
         )
 
+    def as_prompt(self, line_seconds: float = 0.0) -> str:
+        """Text for the LLM, each line prefixed with its start in seconds.
+
+        `line_seconds` joins short segments into longer lines to save tokens.
+        """
+        lines: list[str] = []
+        line_start = float("-inf")
+        for s in self.segments:
+            if s.start - line_start < line_seconds:
+                lines[-1] += " " + s.text.strip()
+            else:
+                line_start = s.start
+                lines.append(f"[{s.start:.0f}] {s.text.strip()}")
+        return "\n".join(lines)
+
     def around(self, timestamp: float, window: float = 5.0) -> str:
         """Get transcript text within `window` seconds of a timestamp."""
         lo, hi = timestamp - window, timestamp + window
@@ -76,6 +90,7 @@ class DigestResult(BaseModel):
     transcript: Transcript
     analysis: Analysis
     screenshots: list[Screenshot] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)  # non-fatal problems
 
 class Screenshot(BaseModel):
     timestamp: float

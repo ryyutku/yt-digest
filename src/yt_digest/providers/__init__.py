@@ -1,80 +1,68 @@
 # src/yt_digest/providers/__init__.py
 
-"""Provider factory. Add new providers here — nothing else in the codebase changes."""
+"""Provider factory. Add new providers here — nothing else in the codebase changes.
+
+Provider SDKs are slow to import, so each one is loaded only when selected.
+"""
 from __future__ import annotations
 
 from yt_digest import config
 from yt_digest.providers.base import LLMProvider, VLMProvider
-from yt_digest.providers.groq_provider import GroqLLMProvider, GroqVLMProvider
+
+PROVIDERS = ("groq", "anthropic", "gemini", "openai-compat", "ollama")
+_OLLAMA_HOST = "http://localhost:11434"
+
+
+def _classes(provider: str) -> tuple[type, type]:
+    if provider == "groq":
+        from yt_digest.providers.groq_provider import GroqLLMProvider, GroqVLMProvider
+        return GroqLLMProvider, GroqVLMProvider
+    if provider == "openai-compat":
+        from yt_digest.providers.openai_compat_provider import (
+            OpenAICompatLLMProvider,
+            OpenAICompatVLMProvider,
+        )
+        return OpenAICompatLLMProvider, OpenAICompatVLMProvider
+    if provider == "ollama":
+        from yt_digest.providers.ollama_provider import OllamaLLMProvider, OllamaVLMProvider
+        return OllamaLLMProvider, OllamaVLMProvider
+    if provider == "anthropic":
+        from yt_digest.providers.anthropic_provider import (
+            AnthropicLLMProvider,
+            AnthropicVLMProvider,
+        )
+        return AnthropicLLMProvider, AnthropicVLMProvider
+    if provider == "gemini":
+        from yt_digest.providers.gemini_provider import GeminiLLMProvider, GeminiVLMProvider
+        return GeminiLLMProvider, GeminiVLMProvider
+    raise ValueError(f"Unknown provider '{provider}'. Supported: {', '.join(PROVIDERS)}.")
+
+
+def make_provider(
+    kind: str, provider: str, model: str, api_key: str | None = None, url: str | None = None
+):
+    """Build a provider. `kind` is "llm" or "vlm"; `url` is a base URL or Ollama host."""
+    provider = provider.lower()
+    if provider in ("openai", "compat"):
+        provider = "openai-compat"
+    cls = _classes(provider)[0 if kind == "llm" else 1]
+    if provider in ("groq", "anthropic", "gemini") and not api_key:
+        raise ValueError(
+            f"No API key for {provider}. Set {kind.upper()}_API_KEY in a .env file "
+            "or the environment."
+        )
+    if provider == "ollama":
+        return cls(model=model, host=url or _OLLAMA_HOST)
+    if provider == "openai-compat":
+        return cls(api_key=api_key or "", model=model, base_url=url)
+    return cls(api_key=api_key or "", model=model)
 
 
 def get_llm_provider() -> LLMProvider:
-    provider = config.LLM_PROVIDER.lower()
-
-    if provider == "groq":
-        return GroqLLMProvider(api_key=config.LLM_API_KEY, model=config.LLM_MODEL)
-
-    if provider in ("openai-compat", "openai", "compat"):
-        from yt_digest.providers.openai_compat_provider import OpenAICompatLLMProvider
-        return OpenAICompatLLMProvider(
-            api_key=config.LLM_API_KEY or "",
-            model=config.LLM_MODEL,
-            base_url=config.LLM_BASE_URL,
-        )
-
-    if provider == "ollama":
-        from yt_digest.providers.ollama_provider import OllamaLLMProvider
-        return OllamaLLMProvider(model=config.LLM_MODEL, host=config.LLM_HOST)
-
-    if provider == "anthropic":
-        from yt_digest.providers.anthropic_provider import AnthropicLLMProvider
-        return AnthropicLLMProvider(
-            api_key=config.LLM_API_KEY or "", model=config.LLM_MODEL
-        )
-
-    if provider == "gemini":
-        from yt_digest.providers.gemini_provider import GeminiLLMProvider
-        return GeminiLLMProvider(
-            api_key=config.LLM_API_KEY or "", model=config.LLM_MODEL
-        )
-
-    raise ValueError(
-        f"Unknown LLM_PROVIDER='{provider}'. "
-        f"Supported: groq, openai-compat, ollama, anthropic, gemini."
-    )
+    url = config.LLM_HOST if config.LLM_PROVIDER.lower() == "ollama" else config.LLM_BASE_URL
+    return make_provider("llm", config.LLM_PROVIDER, config.LLM_MODEL, config.LLM_API_KEY, url)
 
 
 def get_vlm_provider() -> VLMProvider:
-    provider = config.VLM_PROVIDER.lower()
-
-    if provider == "groq":
-        return GroqVLMProvider(api_key=config.VLM_API_KEY, model=config.VLM_MODEL)
-
-    if provider in ("openai-compat", "openai", "compat"):
-        from yt_digest.providers.openai_compat_provider import OpenAICompatVLMProvider
-        return OpenAICompatVLMProvider(
-            api_key=config.VLM_API_KEY or "",
-            model=config.VLM_MODEL,
-            base_url=config.VLM_BASE_URL,
-        )
-
-    if provider == "ollama":
-        from yt_digest.providers.ollama_provider import OllamaVLMProvider
-        return OllamaVLMProvider(model=config.VLM_MODEL, host=config.VLM_HOST)
-
-    if provider == "anthropic":
-        from yt_digest.providers.anthropic_provider import AnthropicVLMProvider
-        return AnthropicVLMProvider(
-            api_key=config.VLM_API_KEY or "", model=config.VLM_MODEL
-        )
-
-    if provider == "gemini":
-        from yt_digest.providers.gemini_provider import GeminiVLMProvider
-        return GeminiVLMProvider(
-            api_key=config.VLM_API_KEY or "", model=config.VLM_MODEL
-        )
-
-    raise ValueError(
-        f"Unknown VLM_PROVIDER='{provider}'. "
-        f"Supported: groq, openai-compat, ollama, anthropic, gemini."
-    )
+    url = config.VLM_HOST if config.VLM_PROVIDER.lower() == "ollama" else config.VLM_BASE_URL
+    return make_provider("vlm", config.VLM_PROVIDER, config.VLM_MODEL, config.VLM_API_KEY, url)

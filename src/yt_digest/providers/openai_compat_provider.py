@@ -23,6 +23,14 @@ from openai import OpenAI
 _JSON_SCHEMA_UNSUPPORTED = (400, 404, 422)
 
 
+def _limits(base_url: str, max_tokens: int, temperature: float) -> dict:
+    """OpenAI's newer models reject max_tokens and temperature, and count their
+    hidden reasoning as output. Other servers still expect the older settings."""
+    if "api.openai.com" in base_url:
+        return {"max_completion_tokens": max_tokens + 8000}
+    return {"max_tokens": max_tokens, "temperature": temperature}
+
+
 def _schema_hint(schema: dict) -> str:
     return (
         "\n\nReturn ONLY a JSON object matching this schema exactly:\n"
@@ -40,6 +48,7 @@ class OpenAICompatLLMProvider:
             raise ValueError("OpenAICompatLLMProvider requires a base_url")
         self.client = OpenAI(api_key=api_key or "not-needed", base_url=base_url)
         self.model = model
+        self.base_url = base_url
 
     def generate_json(
         self,
@@ -65,8 +74,7 @@ class OpenAICompatLLMProvider:
                         "schema": schema,
                     },
                 },
-                temperature=0.3,
-                max_tokens=max_tokens,
+                **_limits(self.base_url, max_tokens, 0.3),
             )
         except Exception as e:  # noqa: BLE001
             status = getattr(e, "status_code", None)
@@ -77,8 +85,7 @@ class OpenAICompatLLMProvider:
                 model=self.model,
                 messages=messages,
                 response_format={"type": "json_object"},
-                temperature=0.3,
-                max_tokens=max_tokens,
+                **_limits(self.base_url, max_tokens, 0.3),
             )
 
         content = resp.choices[0].message.content
@@ -97,6 +104,7 @@ class OpenAICompatVLMProvider:
             raise ValueError("OpenAICompatVLMProvider requires a base_url")
         self.client = OpenAI(api_key=api_key or "not-needed", base_url=base_url)
         self.model = model
+        self.base_url = base_url
 
     def classify_burst(
         self,
@@ -122,8 +130,7 @@ class OpenAICompatVLMProvider:
                 model=self.model,
                 messages=[{"role": "user", "content": content}],
                 response_format={"type": "json_object"},
-                temperature=0.1,
-                max_tokens=max_tokens,
+                **_limits(self.base_url, max_tokens, 0.1),
             )
         except Exception as e:  # noqa: BLE001
             raise RuntimeError(f"{self.name} VLM error: {e}") from e

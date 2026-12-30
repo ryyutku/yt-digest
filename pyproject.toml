@@ -1,6 +1,6 @@
 [project]
 name = "yt-digest"
-version = "0.1.1"
+version = "0.2.0"
 description = "Turn YouTube videos into structured study documents with summaries, transcripts, and verified screenshots."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,7 @@ classifiers = [
     "Intended Audience :: Developers",
     "Intended Audience :: Education",
     "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Education",
@@ -33,15 +34,22 @@ dependencies = [
     "rich>=13.7",
     "python-docx>=1.1",
     "pillow>=10.0",
-    "docx2pdf>=0.1.8; sys_platform == 'win32'",
+    "customtkinter>=5.2",
+    "av>=12",
+    "numpy>=1.24",
+    "latex2mathml>=3.77",
 ]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.4", "build>=1.0", "twine>=5.0"]
+exe = ["pyinstaller>=6.10"]
 
 [project.scripts]
 yt-digest = "yt_digest.cli:app"
 yt-digest-mcp = "yt_digest.mcp_server:main"
+
+[project.gui-scripts]
+yt-digest-gui = "yt_digest.gui:main"
 
 [project.urls]
 Homepage = "https://github.com/ryyutku/yt-digest"
@@ -51,6 +59,9 @@ Issues = "https://github.com/ryyutku/yt-digest/issues"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/yt_digest"]

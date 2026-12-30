@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from yt_digest.audio import download_audio
+from yt_digest.download import download_audio
 from yt_digest.transcribe import transcribe
 
 
